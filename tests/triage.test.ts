@@ -21,6 +21,12 @@ describe('parseSlashCommand', () => {
   it('parses all supported slash commands and falls back to prompt otherwise', () => {
     expect(parseSlashCommand('/swarm build auth')).toEqual({ kind: 'swarm', text: 'build auth' });
     expect(parseSlashCommand('/solo fix typo')).toEqual({ kind: 'solo', text: 'fix typo' });
+    expect(parseSlashCommand('/model')).toEqual({ kind: 'model', args: [] });
+    expect(parseSlashCommand('/model opus')).toEqual({ kind: 'model', args: ['opus'] });
+    expect(parseSlashCommand('/model builder gpt-6.2-sol')).toEqual({
+      kind: 'model',
+      args: ['builder', 'gpt-6.2-sol'],
+    });
     expect(parseSlashCommand('/doctor stop builder --force')).toEqual({
       kind: 'doctor',
       args: ['stop', 'builder', '--force'],

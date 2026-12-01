@@ -15,12 +15,26 @@ export {
 export { ActivityFeed, type ActivityFeedProps } from './components/ActivityFeed.js';
 export { DiffPanel, type DiffPanelProps } from './components/DiffPanel.js';
 export { MarkdownText, type MarkdownTextProps } from './components/MarkdownText.js';
+export { ModelPickerPanel, type ModelPickerPanelProps } from './components/ModelPickerPanel.js';
+export {
+  PROMPT_CONTINUATION_PREFIX,
+  PROMPT_PREFIX,
+  computeDashboardBudgets,
+  computePromptLineWidth,
+  layoutPromptLines,
+  moveCursorVertical,
+  wrapDisplayLines,
+  type DashboardViewportBudget,
+  type PromptLayout,
+  type VisualLine,
+} from './prompt-layout.js';
 export {
   TuiController,
   mapToDashboardStatus,
   type AgentPaneState,
   type ApprovalInboxItem,
   type DashboardAgentStatus,
+  type ModelPickerOption,
   type TuiControllerOptions,
   type TuiFeedItem,
   type TuiLogEntry,

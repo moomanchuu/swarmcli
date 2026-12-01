@@ -24,6 +24,7 @@ export interface TriageOptions {
 export type SlashCommand =
   | { kind: 'swarm'; text: string }
   | { kind: 'solo'; text: string }
+  | { kind: 'model'; args: string[] }
   | { kind: 'doctor'; args: string[] }
   | { kind: 'board' }
   | { kind: 'diff' }
@@ -63,6 +64,11 @@ export function parseSlashCommand(raw: string): SlashCommand {
       return { kind: 'swarm', text: rest };
     case '/solo':
       return { kind: 'solo', text: rest };
+    case '/model':
+      return {
+        kind: 'model',
+        args: rest ? rest.split(/\s+/).filter(Boolean) : [],
+      };
     case '/doctor':
       return {
         kind: 'doctor',

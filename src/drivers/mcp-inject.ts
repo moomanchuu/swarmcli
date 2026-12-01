@@ -1,4 +1,5 @@
 import { providerEnv, validateReadOnlyArgs } from '../config/launch-policy.js';
+import { agentModelArgs } from '../config/models.js';
 import { randomUUID } from 'node:crypto';
 import { checkManagedPath, sanitizeGitSlug } from '../config/managed-path.js';
 import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -144,12 +145,14 @@ export function planMcpInjection(spec: AgentLaunchSpec): PreparedMcpLaunch {
 
   const cliName = normalizeCliName(spec.cli);
   const isAcp = spec.driverMode === 'acp';
-  const extraArgs = spec.extraArgs ?? [];
-  if (spec.permissions === 'read-only') validateReadOnlyArgs(extraArgs);
-  if ((cliName === 'gemini' && !isAcp) || (isAcp && ['claude','codex'].includes(cliName))) {
+  const rawExtraArgs = spec.extraArgs ?? [];
+  const modelArgs = agentModelArgs(spec.model, rawExtraArgs);
+  const effectiveExtraArgs = [...modelArgs, ...rawExtraArgs];
+  if (spec.permissions === 'read-only') validateReadOnlyArgs(effectiveExtraArgs);
+  if (((cliName === 'gemini' || cliName === 'agy') && !isAcp) || (isAcp && ['claude','codex'].includes(cliName))) {
     throw new Error(`Unsupported provider/driver combination: ${cliName} with ${spec.driverMode}`);
   }
-  if (spec.permissions === 'read-only' && !['claude','codex','gemini'].includes(cliName)) {
+  if (spec.permissions === 'read-only' && !['claude','codex','gemini','agy'].includes(cliName)) {
     throw new Error('Read-only agents require a provider with a supported read-only mode');
   }
 
@@ -162,7 +165,7 @@ export function planMcpInjection(spec: AgentLaunchSpec): PreparedMcpLaunch {
       '--append-system-prompt',
       rolePreamble,
       ...(spec.permissions === 'read-only' ? ['--permission-mode', 'plan'] : []),
-      ...extraArgs,
+      ...effectiveExtraArgs,
       ...(spec.singleTurn && !spec.attached && !isAcp ? ['--print'] : []),
       ...(isAcp ? [] : ['--', spec.prompt]),
     ];
@@ -177,18 +180,24 @@ export function planMcpInjection(spec: AgentLaunchSpec): PreparedMcpLaunch {
       `mcp_servers.swarm-blackboard.command=${JSON.stringify(process.execPath)}`,
       '-c',
       `mcp_servers.swarm-blackboard.args=${JSON.stringify(mcpArgs)}`,
-      ...extraArgs,
+      ...effectiveExtraArgs,
       ...(isAcp ? [] : [fullPrompt]),
     ];
   } else if (cliName === 'gemini') {
     args = [
       '--experimental-acp',
       ...(spec.permissions === 'read-only' ? ['--approval-mode','plan'] : []),
-      ...extraArgs,
+      ...effectiveExtraArgs,
       ...(isAcp ? [] : [fullPrompt]),
     ];
+  } else if (cliName === 'agy') {
+    args = [
+      'acp',
+      ...(spec.permissions === 'read-only' ? ['--mode', 'plan'] : []),
+      ...effectiveExtraArgs,
+    ];
   } else {
-    args = [...extraArgs];
+    args = [...effectiveExtraArgs];
   }
 
   return {

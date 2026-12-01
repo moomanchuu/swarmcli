@@ -37,16 +37,27 @@ const CLAUDE_COMMANDS: ReadonlyArray<{ filename: string; content: string }> = [
   {
     filename: 'swarm.md',
     content: `---
-description: Run SwarmCLI multi-agent orchestration across isolated Git worktrees
-argument-hint: <task prompt>
+description: Launch a collaborative multi-model SwarmCLI run and synthesize its findings & worktrees back into Claude Code
+argument-hint: [--last | --models m1,m2] <task prompt>
 ---
 
-Orchestrate a multi-agent SwarmCLI run for the user's request: "$ARGUMENTS".
+Orchestrate a collaborative multi-model SwarmCLI run for "$ARGUMENTS" (no \`swarm.yaml\` or \`default_agent\` setup required):
 
-1. Call \`swarm_plan\` first to triage the task and inspect planned agents/worktrees.
-2. Call \`swarm_run\` with the task prompt (or selected agents) to execute the isolated worktree run.
-3. Summarize each agent's outcome, changed files, \`swarm_board\` status (claims/learnings/escalations), and \`swarm_diff\` readiness.
-4. Do NOT run \`swarm_merge\` with \`dry_run: false\` until the user explicitly confirms merging.
+1. Check if "$ARGUMENTS" starts with inline shortcuts:
+   - \`--last <task>\`: immediately call \`swarm_run\` with \`use_last_roster: true\` and the remaining task prompt.
+   - \`--models <m1,m2,...> <task>\`: split the comma-separated model specs and immediately call \`swarm_run\` with \`models: [...]\` and the remaining task prompt.
+2. Otherwise, choose which models to plug into this swarm:
+   - Call \`swarm_roster_options\` with \`host: "claude"\` (uses the fast disk cache of installed CLIs + your last-used and recent lineups; pass \`refresh: true\` only if you need to re-scan newly installed CLIs).
+   - Use \`AskUserQuestion\` to present:
+     - First / recommended: \`lastUsed\` (if present) as a 1-click choice alongside ready presets from \`presets\` (external models / all installed CLIs).
+     - Or let the user pick individual models from \`availableModels\` via multi-select (external providers such as \`codex\` / \`agy\` / \`gemini\` appear first; \`claude\` models appear marked \`(host)\` so you can include Claude when you want all 3).
+   - If the task prompt itself is empty after selecting models, ask what the swarm should work on.
+3. Launch the collaborative swarm by calling \`swarm_run\` with the chosen \`models\` array (or \`use_last_roster: true\`) and task prompt. Each plugged-in model gets an isolated Git worktree and coordinates on the shared Swarm Blackboard (file claims, learnings, reviews, escalations). Optionally call \`swarm_plan\` first if the user asks to preview before running.
+4. When \`swarm_run\` finishes, inspect the full returned handoff report and report everything clearly back into this Claude Code session:
+   - \`handoffSummary\` and each participant's \`cli\`/\`model\`, exit status, \`output\`, and \`changedFiles\` / \`diffStat\`
+   - All shared blackboard \`learnings\` (what the models discovered and reasoned through together), \`reviews\`, and any \`openEscalations\`
+   - \`unifiedDiff\` readiness (\`readyToMerge\`, \`overlappingFiles\`, \`blockReasons\`).
+5. Do NOT run \`swarm_merge\` with \`dry_run: false\` until the user explicitly confirms merging (preview with \`swarm_merge\` \`dry_run: true\` first).
 `,
   },
   {
@@ -97,20 +108,25 @@ function buildAgySkillMarkdown(): string {
   return `---
 name: swarmcli
 description: >-
-  Orchestrate multi-agent SwarmCLI worktree runs, inspect shared blackboard state,
-  verify cross-agent diffs, safely merge changes, and run Swarm Doctor diagnostics.
-  Use when the user asks to run a swarm across claude/codex/gemini, inspect swarm
-  diffs/board/status, merge worktrees, or debug stuck swarm agents.
+  Plug multiple AI models (GPT/Codex, Claude, Gemini) into a collaborative SwarmCLI run across
+  isolated Git worktrees and a shared blackboard, then hand all findings and diffs back into this session.
+  Use when the user asks to run a swarm across multiple models, reuse their last swarm lineup, inspect
+  swarm diffs/board/status, verify or merge worktrees, or debug stuck swarm agents.
 ---
 
-# SwarmCLI Orchestrator
+# SwarmCLI Collaborative Multi-Model Orchestrator
 
-Use the \`swarm-orchestrator\` MCP tools to coordinate multi-agent coding runs in isolated Git worktrees:
+Use the \`swarm-orchestrator\` MCP tools directly inside this Antigravity (\`agy\`) session — no \`swarm.yaml\` or \`default_agent\` setup is required for multi-model swarms:
 
-1. **Plan & Run**: Call \`swarm_plan\` to preview triage and agent assignments, then \`swarm_run\` (multi-agent worktrees) or \`swarm_solo\` (single agent).
-2. **Inspect Blackboard & Diffs**: Use \`swarm_board\` for active file claims, learnings, reviews, and escalations, and \`swarm_diff\` for unified cross-agent diffs and overlap detection.
-3. **Verify & Merge**: Run \`swarm_verify\` to execute configured \`swarm.yaml\` verification checks inside worktrees. Always preview merges with \`swarm_merge\` (\`dry_run: true\`) before calling \`swarm_merge\` with \`dry_run: false\` and \`confirm: true\`.
-4. **Doctor Diagnostics**: Run \`swarm_doctor_status\` to detect stalled processes, tool-call loops, or abandoned claims; preview repairs with \`swarm_doctor_control\` (\`action: "fix"\`, \`dry_run: true\`) before confirming \`stop\` or \`fix\`.
+1. **Choose Which Models to Plug In**:
+   - Unless the user already passed \`--last\` or explicit models in their request, call \`swarm_roster_options\` with \`host: "agy"\` to read the disk-cached discovered models across installed CLIs plus \`lastUsed\` and recent presets (pass \`refresh: true\` only to re-scan CLI binaries).
+   - Call \`ask_question\` offering \`lastUsed\` (if present) first as a 1-click option alongside ready presets from \`presets\` (external CLIs / all installed CLIs) or custom multi-select from \`availableModels\` (external providers first; \`agy\` models marked as host).
+2. **Run Collaborative Swarm & Synthesize Handoff**:
+   - Call \`swarm_run\` with \`models: [...]\` (or \`use_last_roster: true\`) and the task prompt (or \`swarm_plan\` first if previewing).
+   - When \`swarm_run\` completes, synthesize its returned handoff report directly for the user: \`handoffSummary\`, per-model \`output\`, shared blackboard \`learnings\`, \`reviews\`, \`openEscalations\`, \`changedFiles\` / \`diffStat\`, and \`unifiedDiff\` readiness.
+3. **Inspect Blackboard & Diffs**: Use \`swarm_board\` for detailed blackboard inspection and \`swarm_diff\` for unified cross-agent diffs and overlap detection.
+4. **Verify & Merge**: Run \`swarm_verify\` if \`swarm.yaml\` defines \`verify.commands\`. Always preview merges with \`swarm_merge\` (\`dry_run: true\`) before calling \`swarm_merge\` with \`dry_run: false\` and \`confirm: true\`.
+5. **Doctor Diagnostics**: Run \`swarm_doctor_status\` to detect stalled processes, tool-call loops, or abandoned claims; preview repairs with \`swarm_doctor_control\` (\`action: "fix"\`, \`dry_run: true\`) before confirming \`stop\` or \`fix\`.
 `;
 }
 

@@ -1,5 +1,5 @@
 # SwarmCLI project configuration
-# For now, agents strictly wrap existing installed CLIs (claude, codex, gemini, etc.).
+# For now, agents strictly wrap existing installed CLIs (claude, codex, gemini, agy, etc.).
 # TODO(future): Support direct LLM API key providers alongside wrapped CLI binaries.
 
 version: 1
@@ -12,17 +12,20 @@ triage:
 agents:
   architect:
     cli: claude
+    # model: opus # optional: omit for CLI default; run `swarm model` to see live CLI models
     role: "Break down tasks, define interfaces, and approve final plans."
     permissions: read-only
 
   builder:
     cli: codex
+    # model: gpt-6.2-sol # optional: omit for CLI default; discovered via `codex debug models`
     role: "Implement features and unit tests within claimed file scopes."
     permissions: read-write
 
   auditor:
     stage: review
     cli: gemini
+    # model: gemini-4-neon-high # optional: omit for CLI default (e.g. with cli: agy)
     role: "Review diffs for security issues, edge cases, and regressions."
     permissions: read-only
 

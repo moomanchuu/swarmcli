@@ -94,6 +94,7 @@ export type AgentEvent =
 export interface AgentLaunchSpec {
   agentName: string;
   cli: string;
+  model?: string;
   role: string;
   permissions: 'read-only' | 'read-write';
   worktreePath: string;

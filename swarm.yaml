@@ -1,0 +1,33 @@
+# SwarmCLI project configuration
+# For now, agents strictly wrap existing installed CLIs (claude, codex, gemini, etc.).
+# TODO(future): Support direct LLM API key providers alongside wrapped CLI binaries.
+
+version: 1
+default_agent: claude
+
+triage:
+  mode: manual # user-invoked swarm; legacy auto configs also start solo
+  max_review_rounds: 2
+
+agents:
+  architect:
+    cli: claude
+    model: opus
+    role: "Break down tasks, define interfaces, and approve final plans."
+    permissions: read-only
+
+  builder:
+    cli: codex
+    role: "Implement features and unit tests within claimed file scopes."
+    permissions: read-write
+
+  auditor:
+    stage: review
+    cli: agy
+    role: "Review diffs for security issues, edge cases, and regressions."
+    permissions: read-only
+
+git:
+  base_branch: HEAD
+  auto_cleanup_worktrees: true
+  wip_strategy: copy_to_worktree # copy_to_worktree | auto_commit | require_clean

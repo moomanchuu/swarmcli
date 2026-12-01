@@ -42,7 +42,7 @@ export function resolveDriverKind(spec: AgentLaunchSpec): DriverKind {
     .toLowerCase()
     .replace(/\.(exe|cmd|bat)$/i, '');
 
-  if (cliName === 'gemini') {
+  if (cliName === 'gemini' || cliName === 'agy') {
     return 'acp';
   }
   return 'pty';

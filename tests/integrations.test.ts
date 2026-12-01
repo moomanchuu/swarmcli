@@ -60,6 +60,14 @@ describe('installIntegration', () => {
     for (const cmd of ['swarm.md', 'swarm-diff.md', 'swarm-merge.md', 'swarm-doctor.md']) {
       expect(existsSync(join(repoRoot, '.claude', 'commands', cmd))).toBe(true);
     }
+    expect(existsSync(join(repoRoot, '.claude', 'commands', 'swarm-model.md'))).toBe(false);
+
+    const swarmCmd = readFileSync(join(repoRoot, '.claude', 'commands', 'swarm.md'), 'utf8');
+    expect(swarmCmd).toContain('swarm_roster_options');
+    expect(swarmCmd).toContain('AskUserQuestion');
+    expect(swarmCmd).toContain('--last');
+    expect(swarmCmd).toContain('handoffSummary');
+    expect(swarmCmd).toContain('learnings');
 
     // Re-running without --force skips existing artifacts rather than overwriting
     const rerun = installIntegration({ target: 'claude', repoRoot, scope: 'project' });
@@ -96,9 +104,13 @@ describe('installIntegration', () => {
       '--repo',
       resolve(repoRoot),
     ]);
-    expect(readFileSync(join(pluginDir, 'skills', 'swarmcli', 'SKILL.md'), 'utf8')).toContain(
-      'name: swarmcli',
-    );
+    const skillContent = readFileSync(join(pluginDir, 'skills', 'swarmcli', 'SKILL.md'), 'utf8');
+    expect(skillContent).toContain('name: swarmcli');
+    expect(skillContent).toContain('swarm_roster_options');
+    expect(skillContent).toContain('ask_question');
+    expect(skillContent).toContain('lastUsed');
+    expect(skillContent).toContain('handoffSummary');
+    expect(skillContent).not.toContain('swarm_set_model');
 
     const globalClaude = installIntegration({
       target: 'claude',

@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "swarm-orchestrator": {
+      "command": "/opt/homebrew/Cellar/node/24.1.0/bin/node",
+      "args": [
+        "/Users/jaames/swarmcli/dist/mcp/host-bin.js",
+        "--repo",
+        "/Users/jaames/swarmcli"
+      ]
+    }
+  }
+}

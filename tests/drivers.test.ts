@@ -18,6 +18,7 @@ import {
   type AgentSession,
 } from '../src/drivers/index.js';
 import { extractPermissionToolInfo, isReadOnlyPermissionEligible } from '../src/drivers/acp-driver.js';
+import { soloArgs } from '../src/runner/solo.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const MOCK_ACP_AGENT = resolve(__dirname, 'fixtures/mock-acp-agent.mjs');
@@ -198,6 +199,44 @@ describe('MCP injection and driver utilities', () => {
     });
     expect(() => prepareMcpInjection(geminiPtySpec)).toThrow(/Unsupported/);
 
+    const agyAcpSpec = makeBaseSpec({
+      cli: 'agy',
+      permissions: 'read-only',
+      driverMode: 'acp',
+      model: 'gemini-4-neon-high',
+    });
+    const agyAcpPrepared = prepareMcpInjection(agyAcpSpec);
+    expect(agyAcpPrepared.args).toEqual([
+      'acp',
+      '--mode',
+      'plan',
+      '--model',
+      'gemini-4-neon-high',
+    ]);
+    expect(
+      soloArgs(
+        {
+          name: 'auditor',
+          cli: 'agy',
+          model: 'gemini-4-neon-high',
+          role: 'Audit',
+          permissions: 'read-only',
+          driver: 'auto',
+          timeout_ms: 60000,
+          args: [],
+        },
+        'Review this',
+        '',
+      ),
+    ).toEqual([
+      '--model',
+      'gemini-4-neon-high',
+      '--mode',
+      'plan',
+      '-p',
+      expect.stringContaining('User: Review this'),
+    ]);
+
     const nodeSpec = makeBaseSpec({
       cli: process.execPath,
       extraArgs: [MOCK_PTY_AGENT],
@@ -210,6 +249,7 @@ describe('MCP injection and driver utilities', () => {
 
   it('resolves driver kinds and detects/strips ANSI permission prompts', () => {
     expect(resolveDriverKind(makeBaseSpec({ cli: 'gemini' }))).toBe('acp');
+    expect(resolveDriverKind(makeBaseSpec({ cli: 'agy' }))).toBe('acp');
     expect(resolveDriverKind(makeBaseSpec({ cli: 'claude' }))).toBe('pty');
     expect(resolveDriverKind(makeBaseSpec({ cli: 'codex' }))).toBe('pty');
     expect(

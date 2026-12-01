@@ -60,6 +60,7 @@ export interface PlannedAgentLaunch {
   executable: string;
   agentName: string;
   cli: string;
+  model?: string;
   role: string;
   permissions: 'read-only' | 'read-write';
   driverKind: DriverKind;
@@ -192,6 +193,7 @@ export class SwarmRunner {
       const launchSpec: AgentLaunchSpec = {
         agentName: name,
         cli: config.cli,
+        model: config.model,
         role: config.role,
         permissions: config.permissions,
         worktreePath,
@@ -209,7 +211,7 @@ export class SwarmRunner {
       const stage = agentStage(name, config);
       if (stage === 'review' && config.permissions !== 'read-only') throw new Error('Review stages require read-only permissions');
       return {
-        agentName:name, cli:config.cli, role:config.role, permissions:config.permissions,
+        agentName:name, cli:config.cli, ...(config.model ? {model: config.model} : {}), role:config.role, permissions:config.permissions,
         driverKind, stage, executable:executablePath(config.cli,this.repoRoot),
         worktreePath,
         branch,
@@ -256,7 +258,7 @@ export class SwarmRunner {
       do {
         signal.throwIfAborted();
         const session = await createAgentDriver(agent.driverKind).launch({
-          agentName: agent.agentName, cli: agent.executable, role: agent.role, permissions: agent.permissions,
+          agentName: agent.agentName, cli: agent.executable, model: config.model, role: agent.role, permissions: agent.permissions,
           repoRoot: this.repoRoot, worktreePath: worktree.path, runId: this.runId, dbPath: this.dbPath,
           mcpServerBinPath: this.mcpServerBinPath, extraArgs: config.args, signal,
           singleTurn: true, attached: options.attach === agent.agentName, driverMode: agent.driverKind,

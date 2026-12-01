@@ -328,3 +328,25 @@ it('preserves non-UTF-8 Git patch bytes through a managed review', async () => {
     expect(page.revision).toBe(revision);
   } finally { board.close(); }
 });
+
+it('captures WIP and creates worktrees when .gitignore ignores .swarm/ and .swarm/ files exist on disk', async () => {
+  const repoRoot = createTempGitRepo();
+  writeFileSync(join(repoRoot, '.gitignore'), '.swarm/\n', 'utf8');
+  git(repoRoot, 'add', '.gitignore');
+  git(repoRoot, 'commit', '-m', 'chore: ignore .swarm');
+
+  mkdirSync(join(repoRoot, '.swarm'), { recursive: true });
+  writeFileSync(join(repoRoot, '.swarm', 'blackboard.db'), 'sqlite-placeholder\n', 'utf8');
+  writeFileSync(join(repoRoot, 'src', 'app.ts'), 'export const version = 99;\n', 'utf8');
+  writeFileSync(join(repoRoot, 'notes.txt'), 'untracked note\n', 'utf8');
+
+  const manager = new GitWorktreeManager({ repoRoot, wipStrategy: 'copy_to_worktree' });
+  const snapshot = await manager.captureWipSnapshot();
+  expect(snapshot.isDirty).toBe(true);
+  expect(snapshot.untrackedFiles).toEqual(['notes.txt']);
+
+  const wt = await manager.createWorktree({ runId: 'ignored-swarm', agentName: 'worker', snapshot });
+  expect(readFileSync(join(wt.path, 'src', 'app.ts'), 'utf8')).toBe('export const version = 99;\n');
+  expect(readFileSync(join(wt.path, 'notes.txt'), 'utf8')).toBe('untracked note\n');
+  expect(existsSync(join(wt.path, '.swarm'))).toBe(false);
+});

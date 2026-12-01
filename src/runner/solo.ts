@@ -1,4 +1,5 @@
 import { executablePath, providerEnv, validateReadOnlyArgs } from '../config/launch-policy.js';
+import { agentModelArgs } from '../config/models.js';
 import { spawn } from 'node:child_process';
 import { basename } from 'node:path';
 import type { SwarmConfig } from '../config/schema.js';
@@ -15,23 +16,32 @@ export function soloAgent(config: SwarmConfig, choice = config.default_agent) {
 export function soloArgs(agent: ReturnType<typeof soloAgent>, task: string, history: string) {
   const guidance = 'Handle this request yourself. If parallel agents would help, explain why and suggest /swarm. Only the user can start the swarm.';
   const prompt = [guidance, `Role: ${agent.role}. Permissions: ${agent.permissions}.`, history, `User: ${task}`].filter(Boolean).join('\n\n');
-  const args = [...agent.args];
+  const modelArgs = agentModelArgs(agent.model, agent.args);
   const readOnly = agent.permissions === 'read-only';
-  if (readOnly) validateReadOnlyArgs(args);
+  if (readOnly) validateReadOnlyArgs([...modelArgs, ...agent.args]);
+  const args = [...agent.args];
   switch (basename(agent.cli)) {
     case 'claude':
+      args.unshift(...modelArgs);
       if (readOnly) args.push('--permission-mode', 'plan');
       args.push('-p', prompt);
       break;
     case 'codex':
-      args.push('exec', '-s', readOnly ? 'read-only' : 'workspace-write', '--', prompt);
+      args.push('exec', ...modelArgs, '-s', readOnly ? 'read-only' : 'workspace-write', '--', prompt);
       break;
     case 'gemini':
+      args.unshift(...modelArgs);
       if (readOnly) args.push('--approval-mode', 'plan');
+      args.push('-p', prompt);
+      break;
+    case 'agy':
+      args.unshift(...modelArgs);
+      if (readOnly) args.push('--mode', 'plan');
       args.push('-p', prompt);
       break;
     default:
       if (readOnly) throw new Error('Read-only agents require a supported provider');
+      args.unshift(...modelArgs);
       args.push(prompt);
   }
   return args;

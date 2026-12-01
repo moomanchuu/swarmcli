@@ -10,6 +10,7 @@ export interface SlashCommandSpec {
 export const SLASH_COMMAND_SPECS: readonly SlashCommandSpec[] = [
   { name: '/swarm', usage: '/swarm <task>', description: 'Launch multi-agent team across isolated worktrees' },
   { name: '/solo', usage: '/solo <task>', description: 'Run task with default solo agent' },
+  { name: '/model', usage: '/model [agent] [model|default]', description: 'Open model picker or set an agent model' },
   { name: '/diff', usage: '/diff', description: 'Show unified cross-agent diff & merge readiness' },
   { name: '/verify', usage: '/verify [runId]', description: 'Run verification commands (CLI: swarm verify)' },
   { name: '/board', usage: '/board', description: 'Open shared Blackboard panel' },

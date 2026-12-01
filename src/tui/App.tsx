@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Box, Text, useApp, useInput } from 'ink';
+import { Box, Text, useApp, useInput, useStdout } from 'ink';
 import {
   applyAutocomplete,
   getAtFileSuggestions,
@@ -12,9 +12,16 @@ import { ApprovalInbox } from './components/ApprovalInbox.js';
 import { BlackboardPanel } from './components/BlackboardPanel.js';
 import { DiffPanel } from './components/DiffPanel.js';
 import { DoctorPanel } from './components/DoctorPanel.js';
+import { ModelPickerPanel } from './components/ModelPickerPanel.js';
 import { PromptBar } from './components/PromptBar.js';
 import { StatusHeader } from './components/StatusHeader.js';
 import { WatchdogBanner } from './components/WatchdogBanner.js';
+import {
+  computeDashboardBudgets,
+  computePromptLineWidth,
+  layoutPromptLines,
+  moveCursorVertical,
+} from './prompt-layout.js';
 import type { TuiController, TuiState } from './state.js';
 import { sanitizeTerminalText } from './sanitize.js';
 
@@ -25,6 +32,11 @@ export interface SwarmAppProps {
 
 export function SwarmApp({ controller, disableInput = false }: SwarmAppProps) {
   const { exit } = useApp();
+  const { stdout } = useStdout();
+  const [terminalSize, setTerminalSize] = useState<{ columns: number; rows: number }>(() => ({
+    columns: (stdout as { columns?: number } | undefined)?.columns ?? 80,
+    rows: (stdout as { rows?: number } | undefined)?.rows ?? 30,
+  }));
   const [state, setState] = useState<TuiState>(() => controller.getState());
   const [inputBuffer, setInputBuffer] = useState('');
   const [cursorPos, setCursorPos] = useState(0);
@@ -33,6 +45,8 @@ export function SwarmApp({ controller, disableInput = false }: SwarmAppProps) {
   const [diffScrollOffset, setDiffScrollOffset] = useState(0);
   const historyRef = useRef<string[]>([]);
   const historyIdxRef = useRef<number>(-1);
+  const draftRef = useRef<string>('');
+  const preferredColRef = useRef<number | null>(null);
 
   useEffect(() => {
     setState(controller.getState());
@@ -40,6 +54,30 @@ export function SwarmApp({ controller, disableInput = false }: SwarmAppProps) {
       setState(next);
     });
   }, [controller]);
+
+  useEffect(() => {
+    if (!stdout || typeof stdout.on !== 'function') {
+      return;
+    }
+    const handleResize = () => {
+      const tty = stdout as { columns?: number; rows?: number };
+      setTerminalSize({
+        columns: tty.columns ?? 80,
+        rows: tty.rows ?? 30,
+      });
+    };
+    handleResize();
+    stdout.on('resize', handleResize);
+    return () => {
+      if (typeof stdout.off === 'function') {
+        stdout.off('resize', handleResize);
+      } else {
+        stdout.removeListener('resize', handleResize);
+      }
+    };
+  }, [stdout]);
+
+  const promptLineWidth = computePromptLineWidth(terminalSize.columns);
 
   const repoFiles = useMemo(() => listRepoFiles(state.repoRoot), [state.repoRoot]);
 
@@ -101,6 +139,15 @@ export function SwarmApp({ controller, disableInput = false }: SwarmAppProps) {
         return;
       }
 
+      if (key.ctrl && input.toLowerCase() === 'p') {
+        if (state.viewMode === 'models') {
+          controller.setViewMode('dashboard');
+        } else {
+          controller.openModelPicker();
+        }
+        return;
+      }
+
       if (key.ctrl && input.toLowerCase() === 'd') {
         if (state.viewMode === 'doctor') {
           controller.setViewMode('dashboard');
@@ -152,6 +199,16 @@ export function SwarmApp({ controller, disableInput = false }: SwarmAppProps) {
         return;
       }
 
+      const insertText = (rawText: string) => {
+        const normalized = rawText.replace(/\r\n?/g, '\n');
+        const next = inputBuffer.slice(0, cursorPos) + normalized + inputBuffer.slice(cursorPos);
+        setInputBuffer(next);
+        setCursorPos(cursorPos + normalized.length);
+        setDismissedAutocomplete(false);
+        historyIdxRef.current = -1;
+        preferredColRef.current = null;
+      };
+
       if (key.tab) {
         if (autocomplete.suggestions.length > 0) {
           const picked =
@@ -163,6 +220,12 @@ export function SwarmApp({ controller, disableInput = false }: SwarmAppProps) {
           setCursorPos(replacedPrefix.length);
           setDismissedAutocomplete(false);
           setSelectedSuggestionIndex(0);
+          historyIdxRef.current = -1;
+          preferredColRef.current = null;
+          return;
+        }
+        if (state.viewMode === 'models' && inputBuffer.length === 0) {
+          controller.moveModelPickerAgent(key.shift ? -1 : 1);
           return;
         }
         controller.cycleFocusedAgent(key.shift ? -1 : 1);
@@ -177,6 +240,8 @@ export function SwarmApp({ controller, disableInput = false }: SwarmAppProps) {
           setInputBuffer(trimmedBefore + after);
           setCursorPos(trimmedBefore.length);
           setDismissedAutocomplete(false);
+          historyIdxRef.current = -1;
+          preferredColRef.current = null;
         }
         return;
       }
@@ -185,16 +250,34 @@ export function SwarmApp({ controller, disableInput = false }: SwarmAppProps) {
         setInputBuffer('');
         setCursorPos(0);
         setDismissedAutocomplete(false);
+        draftRef.current = '';
+        historyIdxRef.current = -1;
+        preferredColRef.current = null;
+        return;
+      }
+
+      if (key.ctrl && input.toLowerCase() === 'j') {
+        insertText('\n');
         return;
       }
 
       if (key.return) {
+        if (key.shift || key.meta) {
+          insertText('\n');
+          return;
+        }
         const submitted = inputBuffer.trim();
+        if (!submitted && state.viewMode === 'models') {
+          controller.applySelectedModelPickerOption();
+          return;
+        }
         setInputBuffer('');
         setCursorPos(0);
         setDismissedAutocomplete(false);
         controller.resetFeedScroll();
+        draftRef.current = '';
         historyIdxRef.current = -1;
+        preferredColRef.current = null;
         if (!submitted) {
           return;
         }
@@ -213,11 +296,21 @@ export function SwarmApp({ controller, disableInput = false }: SwarmAppProps) {
       }
 
       if (key.leftArrow) {
+        if (state.viewMode === 'models' && inputBuffer.length === 0) {
+          controller.moveModelPickerAgent(-1);
+          return;
+        }
+        preferredColRef.current = null;
         setCursorPos((prev) => Math.max(0, prev - 1));
         return;
       }
 
       if (key.rightArrow) {
+        if (state.viewMode === 'models' && inputBuffer.length === 0) {
+          controller.moveModelPickerAgent(1);
+          return;
+        }
+        preferredColRef.current = null;
         setCursorPos((prev) => Math.min(inputBuffer.length, prev + 1));
         return;
       }
@@ -229,20 +322,36 @@ export function SwarmApp({ controller, disableInput = false }: SwarmAppProps) {
           );
           return;
         }
+        if (state.viewMode === 'models' && inputBuffer.length === 0) {
+          controller.moveModelPickerOption(-1);
+          return;
+        }
         if (state.viewMode === 'inbox' && inputBuffer.length === 0 && state.inbox.length > 0) {
           controller.moveInboxSelection(-1);
+          return;
+        }
+        const layout = layoutPromptLines(inputBuffer, cursorPos, promptLineWidth);
+        const desiredCol = preferredColRef.current ?? layout.cursorCol;
+        const verticalPos = moveCursorVertical(layout, -1, desiredCol);
+        if (verticalPos !== null) {
+          preferredColRef.current = desiredCol;
+          setCursorPos(verticalPos);
           return;
         }
         const hist = historyRef.current;
         if (hist.length === 0) {
           return;
         }
+        if (historyIdxRef.current === -1) {
+          draftRef.current = inputBuffer;
+        }
         const nextIdx = Math.min(historyIdxRef.current + 1, hist.length - 1);
         historyIdxRef.current = nextIdx;
         const val = hist[nextIdx] ?? '';
         setInputBuffer(val);
         setCursorPos(val.length);
-        setDismissedAutocomplete(false);
+        setDismissedAutocomplete(true);
+        preferredColRef.current = null;
         return;
       }
 
@@ -253,23 +362,41 @@ export function SwarmApp({ controller, disableInput = false }: SwarmAppProps) {
           );
           return;
         }
+        if (state.viewMode === 'models' && inputBuffer.length === 0) {
+          controller.moveModelPickerOption(1);
+          return;
+        }
         if (state.viewMode === 'inbox' && inputBuffer.length === 0 && state.inbox.length > 0) {
           controller.moveInboxSelection(1);
           return;
         }
-        const hist = historyRef.current;
-        if (historyIdxRef.current <= 0) {
+        const layout = layoutPromptLines(inputBuffer, cursorPos, promptLineWidth);
+        const desiredCol = preferredColRef.current ?? layout.cursorCol;
+        const verticalPos = moveCursorVertical(layout, 1, desiredCol);
+        if (verticalPos !== null) {
+          preferredColRef.current = desiredCol;
+          setCursorPos(verticalPos);
+          return;
+        }
+        if (historyIdxRef.current === -1) {
+          return;
+        }
+        if (historyIdxRef.current === 0) {
           historyIdxRef.current = -1;
-          setInputBuffer('');
-          setCursorPos(0);
+          const draft = draftRef.current;
+          setInputBuffer(draft);
+          setCursorPos(draft.length);
+          setDismissedAutocomplete(true);
+          preferredColRef.current = null;
           return;
         }
         const nextIdx = historyIdxRef.current - 1;
         historyIdxRef.current = nextIdx;
-        const val = hist[nextIdx] ?? '';
+        const val = historyRef.current[nextIdx] ?? '';
         setInputBuffer(val);
         setCursorPos(val.length);
-        setDismissedAutocomplete(false);
+        setDismissedAutocomplete(true);
+        preferredColRef.current = null;
         return;
       }
 
@@ -279,6 +406,8 @@ export function SwarmApp({ controller, disableInput = false }: SwarmAppProps) {
           setInputBuffer(next);
           setCursorPos(cursorPos - 1);
           setDismissedAutocomplete(false);
+          historyIdxRef.current = -1;
+          preferredColRef.current = null;
         }
         return;
       }
@@ -300,20 +429,46 @@ export function SwarmApp({ controller, disableInput = false }: SwarmAppProps) {
         }
       }
 
+      if (
+        state.viewMode === 'models' &&
+        inputBuffer.length === 0 &&
+        autocomplete.suggestions.length === 0 &&
+        !key.ctrl &&
+        !key.meta
+      ) {
+        if (input === 's') {
+          controller.setSelectedPickerAgentAsDefault();
+          return;
+        }
+        if (input === 'r') {
+          controller.refreshModelPickerModels();
+          return;
+        }
+      }
+
       if (!key.ctrl && !key.meta && input.length > 0) {
-        const next = inputBuffer.slice(0, cursorPos) + input + inputBuffer.slice(cursorPos);
-        setInputBuffer(next);
-        setCursorPos(cursorPos + input.length);
-        setDismissedAutocomplete(false);
+        insertText(input);
       }
     },
     { isActive: !disableInput },
   );
 
   const recentMessages = state.messages.slice(-3);
+  const promptLineCount = layoutPromptLines(
+    inputBuffer,
+    cursorPos,
+    promptLineWidth,
+  ).lines.length;
+  const dashboardBudgets = computeDashboardBudgets({
+    rows: terminalSize.rows,
+    columns: terminalSize.columns,
+    agentCount: state.agents.length,
+    promptLineCount,
+    hasWatchdog: state.watchdogAlerts.length > 0,
+  });
 
   return (
-    <Box flexDirection="column" gap={1}>
+    <Box flexDirection="column">
       <StatusHeader state={state} />
       <WatchdogBanner alerts={state.watchdogAlerts} />
 
@@ -324,6 +479,9 @@ export function SwarmApp({ controller, disableInput = false }: SwarmAppProps) {
           feed={state.feed}
           scrollOffset={state.feedScrollOffset}
           collapseTools={state.collapseTools}
+          maxPaneLines={dashboardBudgets.maxPaneLines}
+          maxFeedLines={dashboardBudgets.maxFeedLines}
+          contentWidth={dashboardBudgets.contentWidth}
         />
       ) : null}
       {state.viewMode === 'diff' ? (
@@ -341,6 +499,36 @@ export function SwarmApp({ controller, disableInput = false }: SwarmAppProps) {
       {state.viewMode === 'doctor' ? (
         <DoctorPanel report={state.doctorReport} />
       ) : null}
+      {state.viewMode === 'models' ? (() => {
+        const isUnified = state.modelPickerAgentIndex === -1;
+        const selectedAgent = isUnified ? undefined : state.agents[state.modelPickerAgentIndex];
+        const discovered = selectedAgent
+          ? state.discoveredModelsByCli[selectedAgent.cli]
+          : undefined;
+        const loading = isUnified
+          ? state.loadingUnifiedModels
+          : Boolean(selectedAgent && state.loadingModelsForCli === selectedAgent.cli);
+        const discoveryNote = isUnified
+          ? state.unifiedModels && state.unifiedModels.installedClis.length === 0
+            ? 'No built-in CLI binaries detected on PATH; use /model cli:model.'
+            : undefined
+          : discovered && discovered.models.length === 0
+            ? discovered.error
+              ? `Could not query models from ${selectedAgent?.cli}: ${discovered.error}`
+              : `${selectedAgent?.cli} did not return a model list; enter any model via /model.`
+            : undefined;
+        return (
+          <ModelPickerPanel
+            config={state.config}
+            agents={state.agents}
+            selectedAgentIndex={state.modelPickerAgentIndex}
+            selectedOptionIndex={state.modelPickerOptionIndex}
+            options={controller.getModelPickerOptions()}
+            loading={loading}
+            discoveryNote={discoveryNote}
+          />
+        );
+      })() : null}
 
       {state.viewMode !== 'inbox' && state.inbox.length > 0 ? (
         <ApprovalInbox items={state.inbox} compact />
@@ -360,7 +548,7 @@ export function SwarmApp({ controller, disableInput = false }: SwarmAppProps) {
                       ? 'cyan'
                       : 'gray'
               }
-              wrap="truncate-end"
+              wrap="wrap"
             >
               [{msg.level}] {sanitizeTerminalText(msg.text)}
             </Text>
@@ -376,6 +564,7 @@ export function SwarmApp({ controller, disableInput = false }: SwarmAppProps) {
         selectedSuggestionIndex={selectedSuggestionIndex}
         viewMode={state.viewMode}
         collapseTools={state.collapseTools}
+        contentWidth={promptLineWidth}
       />
     </Box>
   );

@@ -7,7 +7,32 @@ import { StringDecoder } from 'node:string_decoder';
 import { checkLaunchTrust, executablePath, trustLaunchers } from './config/launch-policy.js';
 import { runSolo, soloAgent, soloArgs } from './runner/solo.js';
 import { resolve } from 'node:path';
-import { DEFAULT_SWARM_YAML, loadSwarmConfig, parseSwarmConfig, type SwarmConfig } from './config/schema.js';
+import {
+  BUILTIN_CLI_PROVIDERS,
+  detectInstalledClis,
+  discoverAllInstalledModels,
+  discoverModelsForCli,
+  inferCliForModel,
+  isClearModelKeyword,
+  normalizeModelSetting,
+  normalizeProviderName,
+  parseQualifiedModelInput,
+  validateModelName,
+  type BuiltinCliProvider,
+  type DiscoveredModels,
+  type UnifiedModelChoice,
+} from './config/models.js';
+import {
+  DEFAULT_AGENT_CHOICES,
+  loadSwarmConfig,
+  parseSwarmConfig,
+  renderDefaultSwarmYaml,
+  resolveConfiguredAgentName,
+  resolveTargetForCliModel,
+  updateSwarmConfigFile,
+  type DefaultAgentChoice,
+  type SwarmConfig,
+} from './config/schema.js';
 import { BlackboardService, type BoardSnapshot } from './db/blackboard.js';
 import { checkoutRoot, openBlackboardDb, repositoryRoot, resolveDbPath, worktreeSession } from './db/client.js';
 import { ProcessRegistry } from './db/processes.js';
@@ -43,6 +68,9 @@ interface CommonFlags {
   dbPath?: string;
   repoRoot?: string;
   agentId?: string;
+  defaultAgent?: DefaultAgentChoice;
+  defaultAgentTarget?: string;
+  model?: string;
   runId?: string;
   configPath?: string;
   agents?: string[];
@@ -79,8 +107,208 @@ function parseDriverMode(value: string): DriverMode {
   throw new Error(`Invalid --driver "${value}". Expected "auto", "acp", or "pty".`);
 }
 
+function parseDefaultAgentFlag(value: string): DefaultAgentChoice {
+  const normalized = value.trim().toLowerCase();
+  if ((DEFAULT_AGENT_CHOICES as readonly string[]).includes(normalized)) {
+    return normalized as DefaultAgentChoice;
+  }
+  throw new Error(`Invalid --default-agent "${value}". Expected "claude", "gemini", "codex", or "agy".`);
+}
+
+function parseModelFlagValue(value: string): string {
+  const parsed = parseQualifiedModelInput(value);
+  if (parsed.cli) {
+    return parsed.model ? `${parsed.cli}:${parsed.model}` : `${parsed.cli}:default`;
+  }
+  return isClearModelKeyword(value) ? 'default' : validateModelName(value);
+}
+
+/**
+ * Prompt the user in a TTY with a single model-first list across all installed CLIs.
+ * Selecting a model automatically determines both the CLI harness and model.
+ */
+async function promptDefaultModelFirst(options?: {
+  header?: string;
+  filterCli?: DefaultAgentChoice;
+}): Promise<{ cli: DefaultAgentChoice; model?: string; installedClis: BuiltinCliProvider[] } | undefined> {
+  if (options?.header) {
+    process.stderr.write(`${options.header}\n`);
+  }
+  process.stderr.write('Discovering available models from installed CLIs...\n');
+  const discovered = await discoverAllInstalledModels({
+    providers: options?.filterCli ? [options.filterCli] : undefined,
+  });
+  const installedClis = discovered.installedClis;
+  const choices: UnifiedModelChoice[] =
+    discovered.choices.length > 0
+      ? discovered.choices
+      : (options?.filterCli ? [options.filterCli] : [...BUILTIN_CLI_PROVIDERS]).map((cli) => ({
+          id: null,
+          cli,
+          label: 'CLI default',
+          description: `Let ${cli} choose its default model`,
+          source: 'default' as const,
+        }));
+
+  process.stderr.write('Select default model (CLI harness in brackets):\n');
+  choices.forEach((choice, idx) => {
+    const title = choice.id
+      ? choice.label !== choice.id
+        ? `${choice.label} (${choice.id})`
+        : choice.id
+      : 'CLI default';
+    const detail = choice.id ? '' : ` — ${choice.description}`;
+    process.stderr.write(`  ${String(idx + 1).padStart(2, ' ')}) ${title} [${choice.cli}]${detail}\n`);
+  });
+
+  if (installedClis.length === 0) {
+    process.stderr.write('  (no built-in CLI binaries detected on PATH — pick a harness or enter cli:model)\n');
+  }
+
+  const maxChoice = choices.length;
+  const rl = questionInterface({ input: process.stdin, output: process.stderr });
+  const end = new AbortController();
+  rl.once('close', () => end.abort());
+  rl.once('SIGINT', () => end.abort());
+  try {
+    while (!end.signal.aborted) {
+      let reply: string;
+      try {
+        reply = await rl.question(`Model [1-${maxChoice}, model name, or cli:model, default: 1]: `, {
+          signal: end.signal,
+        });
+      } catch (error) {
+        if (end.signal.aborted) {
+          process.stderr.write('\n');
+          return undefined;
+        }
+        throw error;
+      }
+      const trimmed = reply.trim();
+      if (trimmed === '') {
+        const first = choices[0]!;
+        return { cli: first.cli, model: first.id ?? undefined, installedClis };
+      }
+      if (/^\d+$/.test(trimmed)) {
+        const index = Number(trimmed);
+        if (index >= 1 && index <= maxChoice) {
+          const picked = choices[index - 1]!;
+          return { cli: picked.cli, model: picked.id ?? undefined, installedClis };
+        }
+        process.stderr.write(`Invalid choice "${trimmed}". Enter 1-${maxChoice} or a model name.\n`);
+        continue;
+      }
+
+      const lower = trimmed.toLowerCase();
+      if ((BUILTIN_CLI_PROVIDERS as readonly string[]).includes(lower)) {
+        return { cli: lower as DefaultAgentChoice, installedClis };
+      }
+
+      try {
+        const parsed = parseQualifiedModelInput(trimmed);
+        if (parsed.cli) {
+          return { cli: parsed.cli, model: parsed.model ?? undefined, installedClis };
+        }
+        if (!parsed.model) {
+          const fallbackCli = options?.filterCli ?? choices[0]!.cli;
+          return { cli: fallbackCli, installedClis };
+        }
+        const inferredCli =
+          options?.filterCli ??
+          inferCliForModel(
+            parsed.model,
+            installedClis.length > 0 ? installedClis : BUILTIN_CLI_PROVIDERS,
+            choices,
+          );
+        if (!inferredCli) {
+          const available = installedClis.length > 0 ? installedClis : BUILTIN_CLI_PROVIDERS;
+          process.stderr.write(
+            `Model "${parsed.model}" could run on multiple CLIs (${available.join(', ')}). Specify as <cli>:${parsed.model}.\n`,
+          );
+          continue;
+        }
+        return { cli: inferredCli, model: parsed.model, installedClis };
+      } catch (error) {
+        process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+      }
+    }
+    return undefined;
+  } finally {
+    rl.close();
+  }
+}
+
+async function discoverModelsForAgents(
+  config: SwarmConfig,
+  targetAgent?: string,
+): Promise<Map<string, DiscoveredModels>> {
+  const entries = targetAgent
+    ? [[targetAgent, config.agents[targetAgent]!] as const]
+    : Object.entries(config.agents);
+  const uniqueClis = [...new Set(entries.map(([, agent]) => agent.cli))];
+  const discovered = await Promise.all(uniqueClis.map((cli) => discoverModelsForCli(cli)));
+  return new Map(uniqueClis.map((cli, idx) => [cli, discovered[idx]!]));
+}
+
+function formatModelSummary(
+  config: SwarmConfig,
+  discoveredByCli: ReadonlyMap<string, DiscoveredModels>,
+  targetAgent?: string,
+): string {
+  const resolvedDefault = (() => {
+    try {
+      return resolveConfiguredAgentName(config);
+    } catch {
+      return config.default_agent;
+    }
+  })();
+  const entries = targetAgent
+    ? [[targetAgent, config.agents[targetAgent]!] as const]
+    : Object.entries(config.agents);
+  const activeAgent = config.agents[resolvedDefault];
+  const activeSummary = activeAgent
+    ? `${activeAgent.model ?? 'CLI default'} [${activeAgent.cli}] (role: ${resolvedDefault})`
+    : config.default_agent;
+  const lines = [`active default: ${activeSummary}`];
+  for (const [name, agent] of entries) {
+    const marker = name === resolvedDefault ? '*' : ' ';
+    const modelLabel = agent.model ?? 'CLI default';
+    lines.push(`${marker} ${name}: model=${modelLabel}, cli=${agent.cli} (${agent.permissions})`);
+    const models = discoveredByCli.get(agent.cli)?.models ?? [];
+    if (targetAgent && models.length > 0) {
+      lines.push(`  available: ${models.map((m) => m.id).join(', ')}`);
+    }
+  }
+  return lines.join('\n') + '\n';
+}
+
 function configPathFor(flags: CommonFlags): string {
   return flags.configPath ?? (existsSync('swarm.yaml') ? 'swarm.yaml' : resolve(repositoryRoot(), 'swarm.yaml'));
+}
+
+/** Load swarm.yaml, or interactively prompt to create one on first TTY run. */
+async function loadOrInitConfig(flags: CommonFlags): Promise<SwarmConfig | undefined> {
+  const path = configPathFor(flags);
+  if (flags.configPath || existsSync(path)) return loadSwarmConfig(path);
+  if (!process.stdin.isTTY || flags.json || flags.dryRun) return loadSwarmConfig(path);
+  const picked = await promptDefaultModelFirst({ header: `No swarm.yaml found at ${path}.` });
+  if (!picked) {
+    process.stderr.write('Aborted.\n');
+    process.exitCode = 1;
+    return undefined;
+  }
+  writeFileSync(
+    path,
+    renderDefaultSwarmYaml(picked.cli, {
+      model: picked.model,
+      installedClis: picked.installedClis,
+    }),
+    'utf8',
+  );
+  process.stdout.write(
+    `Created ${path} (model: ${picked.model ?? 'CLI default'} via ${picked.cli}, default_agent: ${picked.cli})\n`,
+  );
+  return loadSwarmConfig(path);
 }
 
 /** Project config when present, otherwise schema defaults (strictest merge policy). */
@@ -112,7 +340,7 @@ function loadRunGate(flags: CommonFlags, usage: string): {runId: string; gate: M
 
 function parseFlags(command: string, argv: string[]): CommonFlags {
   const allowed: Record<string, string[]> = {
-    trust: ['config'], run: ['config','db','run','agents','agent','driver','attach','swarm','keep-worktrees','dry-run','plain','json','stall-seconds'],
+    trust: ['config'], run: ['config','db','run','agents','agent','model','driver','attach','swarm','keep-worktrees','dry-run','plain','json','stall-seconds'],
     tui: ['config','db','run','driver','keep-worktrees','stall-seconds'],
     diff: ['config','db','run','patch','json'],
     verify: ['config','db','run','json'],
@@ -123,9 +351,10 @@ function parseFlags(command: string, argv: string[]): CommonFlags {
     mcp: ['db','run','agent'],
     'mcp-host': ['repo','config','db'],
     integrate: ['global','dry-run','force','json'],
-    init: ['force'],
+    init: ['force','default-agent','model'],
+    model: ['config','default-agent','json'],
   };
-  const strings = new Set(['db','repo','run','agents','agent','attach','driver','config','limit','offset','amend-version','stall-seconds','restart','question','answer','message']);
+  const strings = new Set(['db','repo','run','agents','agent','default-agent','model','attach','driver','config','limit','offset','amend-version','stall-seconds','restart','question','answer','message']);
   const options: Record<string, {type: 'string' | 'boolean'; short?: string}> = {help: {type: 'boolean', short: 'h'}};
   for (const key of allowed[command]) options[key] = {type: strings.has(key) ? 'string' : 'boolean'};
   if (command === 'init') options.force.short = 'f';
@@ -150,6 +379,8 @@ function parseFlags(command: string, argv: string[]): CommonFlags {
     if (answer && value('restart')) throw new Error('Choose one repair per command');
   }
   const driver = value('driver');
+  const defaultAgentRaw = value('default-agent');
+  const modelRaw = value('model');
   const agents = value('agents')?.split(',').map(name => name.trim());
   if (agents?.includes('') || (agents && new Set(agents).size !== agents.length)) throw new Error('Specify distinct agent names');
   const amendVersion = value('amend-version') === undefined ? undefined : Number(value('amend-version'));
@@ -168,6 +399,9 @@ function parseFlags(command: string, argv: string[]): CommonFlags {
     repoRoot: value('repo') ?? process.env.SWARM_REPO_ROOT,
     runId: value('run') ?? process.env.SWARM_RUN_ID,
     agentId: value('agent') ?? (command === 'mcp' ? process.env.SWARM_AGENT_ID : undefined),
+    defaultAgent: command === 'init' && defaultAgentRaw ? parseDefaultAgentFlag(defaultAgentRaw) : undefined,
+    defaultAgentTarget: command === 'model' && defaultAgentRaw ? defaultAgentRaw.trim() : undefined,
+    model: modelRaw !== undefined ? parseModelFlagValue(modelRaw) : undefined,
     attach:value('attach'), configPath: value('config'), driver: driver ? parseDriverMode(driver) : undefined, agents,
     swarm: !!values.swarm, global: !!values.global, keepWorktrees: !!values['keep-worktrees'], dryRun: !!values['dry-run'],
     plain: !!values.plain, patch: !!values.patch, commit: !!values.commit, message: value('message'),
@@ -200,7 +434,8 @@ Commands:
   mcp               Start the worker stdio MCP Blackboard server for agent CLIs
   mcp-host          Start the Host/Orchestrator stdio MCP server for Claude Code / AGY
   trust             Trust reviewed launcher settings from swarm.yaml
-  init              Write a starter swarm.yaml in the current directory
+  init              Create swarm.yaml after prompting for default agent & model
+  model             Inspect or update agent models and default_agent in swarm.yaml
   board             Display active file claims, learnings, reviews, and escalations
   resolve           Resolve an open user escalation: swarm resolve <id> <answer...>
   recover <id>      Release one abandoned claim
@@ -231,7 +466,9 @@ Common Options:
   --db <path>         Path to SQLite blackboard DB (default: .swarm/blackboard.db)
   --run <id>          Run identifier namespace (default: "default" or generated for "run")
   --agent <id>        Solo agent choice or MCP session identity
-  --json              Output JSON (for "board", "run", "diff", "verify", "merge", "worktrees")
+  --default-agent <name> Default agent for "swarm init" (claude|gemini|codex|agy) or "swarm model"
+  --model <name>      Model override for "swarm init" or solo "swarm run" (use "default" to clear)
+  --json              Output JSON (for "board", "run", "diff", "verify", "merge", "worktrees", "model")
   --force, -f         Overwrite existing swarm.yaml / bypass merge block / force stop
   -h, --help          Show help
   -v, --version       Show version
@@ -702,7 +939,7 @@ async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   if (argv[0] === '--help' || argv[0] === '-h') { printHelp(); return; }
   if (argv[0] === '--version' || argv[0] === '-v') { console.log(VERSION); return; }
-  const commands = ['run','tui','diff','verify','merge','doctor','trust','worktrees','integrate','mcp','mcp-host','init','board','resolve','reset','recover'];
+  const commands = ['run','tui','diff','verify','merge','doctor','trust','worktrees','integrate','mcp','mcp-host','init','model','board','resolve','reset','recover'];
   const command = commands.includes(argv[0]) ? argv.shift()! : 'run';
   const flags = parseFlags(command, argv);
   if (flags.help) { printHelp(); return; }
@@ -717,10 +954,12 @@ async function main(): Promise<void> {
       if (!process.stdin.isTTY) {
         throw new Error('swarm tui requires an interactive terminal (TTY)');
       }
-      const config = loadSwarmConfig(flags.configPath ?? (existsSync('swarm.yaml') ? 'swarm.yaml' : resolve(repositoryRoot(), 'swarm.yaml')));
+      const config = await loadOrInitConfig(flags);
+      if (!config) return;
       await launchTui({
         repoRoot: checkoutRoot(),
         config,
+        configPath: configPathFor(flags),
         dbPath: flags.dbPath,
         runId: flags.runId,
         driverOverride: flags.driver,
@@ -730,7 +969,9 @@ async function main(): Promise<void> {
       return;
     }
     case 'run': {
-      const config = loadSwarmConfig(flags.configPath ?? (existsSync('swarm.yaml') ? 'swarm.yaml' : resolve(repositoryRoot(), 'swarm.yaml')));
+      const initialConfig = await loadOrInitConfig(flags);
+      if (!initialConfig) return;
+      let config: SwarmConfig = initialConfig;
       let history = '';
       let lastTask = '';
       const dispatch = async (query: string) => {
@@ -739,6 +980,44 @@ async function main(): Promise<void> {
           await runDoctor({...doctorFlags, dryRun: flags.dryRun || doctorFlags.dryRun,
             json: flags.json || doctorFlags.json, runId:doctorFlags.runId ?? flags.runId, dbPath:doctorFlags.dbPath ?? flags.dbPath});
           return;
+        }
+        if (/^\/model(?:\s|$)/i.test(query.trim())) {
+          const args = query.trim().split(/\s+/).slice(1);
+          if (args.length === 0) {
+            const discovered = await discoverModelsForAgents(config);
+            process.stdout.write(formatModelSummary(config, discovered));
+            return;
+          }
+          if (args.length === 1 && Object.prototype.hasOwnProperty.call(config.agents, args[0]!) && !isClearModelKeyword(args[0]!)) {
+            const discovered = await discoverModelsForAgents(config, args[0]!);
+            process.stdout.write(formatModelSummary(config, discovered, args[0]!));
+            return;
+          }
+          if (args.length <= 2) {
+            if (args.length === 1) {
+              const qualified = parseQualifiedModelInput(args[0]!);
+              if (qualified.cli) {
+                const target = resolveTargetForCliModel(config, qualified.cli);
+                const updated = updateSwarmConfigFile(configPathFor(flags), {
+                  agent: target.agentName,
+                  ...(target.updateCli ? { cli: qualified.cli } : {}),
+                  model: qualified.model,
+                  defaultAgent: target.agentName,
+                });
+                config = updated.config;
+                process.stdout.write(`Active default model: ${config.agents[target.agentName]?.model ?? 'CLI default'} [${config.agents[target.agentName]?.cli ?? qualified.cli}] (saved to ${updated.configPath})\n`);
+                return;
+              }
+            }
+            const agent = args.length === 2 ? args[0] : undefined;
+            const model = args.length === 2 ? args[1] : args[0];
+            const updated = updateSwarmConfigFile(configPathFor(flags), { agent, model });
+            config = updated.config;
+            const resolved = updated.resolvedAgent ?? resolveConfiguredAgentName(config);
+            process.stdout.write(`Set model for ${resolved} to ${config.agents[resolved]?.model ?? 'CLI default'} (saved to ${updated.configPath})\n`);
+            return;
+          }
+          throw new Error('Usage: /model [agent] [model|default]');
         }
         if (flags.agentId && (flags.swarm || flags.agents)) throw new Error('Choose either --agent or a team');
         const decision = triageTask({
@@ -754,15 +1033,18 @@ async function main(): Promise<void> {
         lastTask = prompt;
         if (decision.route === 'solo') {
           if (flags.driver || flags.keepWorktrees || flags.attach) throw new Error('--attach, --driver and --keep-worktrees apply to swarm worktrees');
-          const agent = soloAgent(config, flags.agentId);
+          const qualifiedSolo = flags.model !== undefined ? parseQualifiedModelInput(flags.model) : undefined;
+          const baseAgent = soloAgent(config, flags.agentId ?? qualifiedSolo?.cli);
+          const effectiveModel = qualifiedSolo ? (qualifiedSolo.model ?? undefined) : baseAgent.model;
+          const agent = { ...baseAgent, model: effectiveModel };
           if (flags.dryRun) {
-            const plan = {mode: 'solo', agent: agent.name, cli: agent.cli, executable: executablePath(agent.cli, checkoutRoot()), args: soloArgs(agent, prompt, history), cwd: process.cwd(), prompt, triage: decision};
+            const plan = {mode: 'solo', agent: agent.name, cli: agent.cli, model: agent.model ?? null, executable: executablePath(agent.cli, checkoutRoot()), args: soloArgs(agent, prompt, history), cwd: process.cwd(), prompt, triage: decision};
             console.log(flags.json ? JSON.stringify(plan) : `Solo: ${agent.name} in ${plan.cwd} ${JSON.stringify([plan.executable, ...plan.args])}\nTriage: ${decision.reason}`);
             return;
           }
           checkLaunchTrust(checkoutRoot(), config, [agent.name]);
           const result = await runSolo(agent, prompt, history, flags.json, checkoutRoot());
-          if (flags.json) console.log(JSON.stringify({mode: 'solo', agent: agent.name, ...result}));
+          if (flags.json) console.log(JSON.stringify({mode: 'solo', agent: agent.name, model: agent.model ?? null, ...result}));
           if (result.code) process.exitCode = result.code;
           else history = (history + `\nUser: ${prompt}\nAssistant: ${result.output}\n`).slice(-24000);
           return;
@@ -776,6 +1058,7 @@ async function main(): Promise<void> {
         await launchTui({
           repoRoot: checkoutRoot(),
           config,
+          configPath: configPathFor(flags),
           dbPath: flags.dbPath,
           runId: flags.runId,
           driverOverride: flags.driver,
@@ -1053,8 +1336,161 @@ async function main(): Promise<void> {
         process.exitCode = 1;
         return;
       }
-      writeFileSync(targetPath, DEFAULT_SWARM_YAML, 'utf8');
-      process.stdout.write(`Created ${targetPath}\n`);
+      const qualifiedModel = flags.model !== undefined ? parseQualifiedModelInput(flags.model) : undefined;
+      let defaultAgent: DefaultAgentChoice | undefined = flags.defaultAgent ?? qualifiedModel?.cli;
+      let modelChoice: string | undefined = qualifiedModel ? (qualifiedModel.model ?? undefined) : undefined;
+      let installedClis = detectInstalledClis();
+
+      if (flags.model === undefined && !flags.defaultAgent && process.stdin.isTTY) {
+        const picked = await promptDefaultModelFirst();
+        if (!picked) {
+          process.stderr.write('Aborted.\n');
+          process.exitCode = 1;
+          return;
+        }
+        defaultAgent = picked.cli;
+        modelChoice = picked.model;
+        installedClis = picked.installedClis;
+      } else if (flags.model === undefined && flags.defaultAgent && process.stdin.isTTY) {
+        const picked = await promptDefaultModelFirst({ filterCli: flags.defaultAgent });
+        if (!picked) {
+          process.stderr.write('Aborted.\n');
+          process.exitCode = 1;
+          return;
+        }
+        defaultAgent = picked.cli;
+        modelChoice = picked.model;
+        installedClis = picked.installedClis;
+      } else {
+        defaultAgent ??= 'claude';
+      }
+
+      writeFileSync(
+        targetPath,
+        renderDefaultSwarmYaml(defaultAgent, {
+          model: modelChoice,
+          installedClis,
+        }),
+        'utf8',
+      );
+      process.stdout.write(
+        `Created ${targetPath} (model: ${modelChoice ?? 'CLI default'} via ${defaultAgent}, default_agent: ${defaultAgent})\n`,
+      );
+      return;
+    }
+
+    case 'model': {
+      const path = configPathFor(flags);
+      const config = loadSwarmConfig(path);
+      const pos = flags.positionals;
+      if (pos.length > 2) {
+        throw new Error('Usage: swarm model [agent] [model|default|cli:model] [--default-agent <agent>]');
+      }
+      const isInspectSingleAgent =
+        pos.length === 1 &&
+        !flags.defaultAgentTarget &&
+        Object.prototype.hasOwnProperty.call(config.agents, pos[0]!) &&
+        !isClearModelKeyword(pos[0]!);
+      if ((pos.length === 0 && !flags.defaultAgentTarget) || isInspectSingleAgent) {
+        const target = isInspectSingleAgent ? pos[0]! : undefined;
+        const discoveredByCli = await discoverModelsForAgents(config, target);
+        const unified = target ? undefined : await discoverAllInstalledModels();
+        if (flags.json) {
+          const resolvedDefault = (() => {
+            try {
+              return resolveConfiguredAgentName(config);
+            } catch {
+              return config.default_agent;
+            }
+          })();
+          const agents = Object.entries(config.agents)
+            .filter(([name]) => !target || name === target)
+            .map(([name, agent]) => {
+              const info = discoveredByCli.get(agent.cli);
+              return {
+                agentName: name,
+                cli: agent.cli,
+                provider: normalizeProviderName(agent.cli),
+                model: agent.model ?? null,
+                availableModels: info?.models ?? [],
+                modelSource: info?.source ?? 'none',
+                ...(info?.error ? { discoveryError: info.error } : {}),
+              };
+            });
+          process.stdout.write(
+            `${JSON.stringify({
+              configPath: resolve(path),
+              defaultAgent: config.default_agent,
+              resolvedDefaultAgent: resolvedDefault,
+              ...(unified ? { installedClis: unified.installedClis, availableModels: unified.choices } : {}),
+              agents,
+            }, null, 2)}\n`,
+          );
+        } else {
+          process.stdout.write(formatModelSummary(config, discoveredByCli, target));
+        }
+        return;
+      }
+
+      const qualified = pos.length === 1 && !flags.defaultAgentTarget
+        ? parseQualifiedModelInput(pos[0]!)
+        : undefined;
+      if (qualified?.cli) {
+        const target = resolveTargetForCliModel(config, qualified.cli);
+        const updated = updateSwarmConfigFile(path, {
+          agent: target.agentName,
+          ...(target.updateCli ? { cli: qualified.cli } : {}),
+          model: qualified.model,
+          defaultAgent: target.agentName,
+        });
+        const activeModel = updated.config.agents[target.agentName]?.model ?? null;
+        if (flags.json) {
+          process.stdout.write(
+            `${JSON.stringify({
+              configPath: updated.configPath,
+              defaultAgent: updated.config.default_agent,
+              resolvedAgent: target.agentName,
+              cli: updated.config.agents[target.agentName]?.cli ?? qualified.cli,
+              model: activeModel,
+            }, null, 2)}\n`,
+          );
+        } else {
+          process.stdout.write(
+            `Updated ${updated.configPath}: model -> ${activeModel ?? 'CLI default'} [${updated.config.agents[target.agentName]?.cli ?? qualified.cli}] (default_agent: ${updated.config.default_agent})\n`,
+          );
+        }
+        return;
+      }
+
+      const agentTarget = pos.length === 2 ? pos[0] : undefined;
+      const modelInput = pos.length === 2 ? pos[1] : pos.length === 1 ? pos[0] : undefined;
+      const updated = updateSwarmConfigFile(path, {
+        agent: agentTarget,
+        model: modelInput,
+        defaultAgent: flags.defaultAgentTarget,
+      });
+      const resolvedAgent = updated.resolvedAgent;
+      if (flags.json) {
+        process.stdout.write(
+          `${JSON.stringify({
+            configPath: updated.configPath,
+            defaultAgent: updated.config.default_agent,
+            resolvedAgent: resolvedAgent ?? null,
+            model: resolvedAgent ? (updated.config.agents[resolvedAgent]?.model ?? null) : null,
+          }, null, 2)}\n`,
+        );
+      } else {
+        const parts: string[] = [];
+        if (resolvedAgent && modelInput !== undefined) {
+          parts.push(
+            `model for ${resolvedAgent} -> ${updated.config.agents[resolvedAgent]?.model ?? 'CLI default'}`,
+          );
+        }
+        if (flags.defaultAgentTarget !== undefined) {
+          parts.push(`default_agent -> ${updated.config.default_agent}`);
+        }
+        process.stdout.write(`Updated ${updated.configPath}: ${parts.join(', ')}\n`);
+      }
       return;
     }
 

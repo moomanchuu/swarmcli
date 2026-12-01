@@ -26,20 +26,22 @@ Or run directly via `node dist/cli.js ...`.
 
 ## Using the master CLI
 
-Run `swarm init` in the project and set `default_agent` in `swarm.yaml` to a configured role name or an unambiguous CLI name. The default agent inherits that entry’s permissions. Open `swarm` for a prompt, or pass a query directly.
+Run `swarm init` in the project (or run `swarm` directly in an interactive terminal without `swarm.yaml`) and pick your **default model** from the unified list discovered live across whichever CLIs you have installed (`claude`, `codex`, `agy`, `gemini`)—or type any `model` or `cli:model`. Picking a model automatically configures the matching CLI harness and `default_agent` in `swarm.yaml`. You can also pass `swarm init --model <cli:model>` non-interactively, or inspect/switch models anytime with `swarm model [cli:model | agent model]`. Open `swarm` for a prompt, or pass a query directly.
 
 ```bash
-swarm                         # Launch the Ink TUI dashboard in an interactive terminal
-swarm tui                     # Explicitly launch the Ink TUI dashboard
-swarm --plain                 # Fall back to the line-by-line REPL
+swarm                             # Launch the Ink TUI dashboard in an interactive terminal
+swarm tui                         # Explicitly launch the Ink TUI dashboard
+swarm --plain                     # Fall back to the line-by-line REPL
 swarm "Explain this module"
-swarm run "Add a health check" --agent builder
+swarm run "Add a health check" --agent builder --model gpt-6.2-sol
+swarm model agy:gemini-4-neon-high # Switch active default model & harness in swarm.yaml
 swarm run --swarm "Implement and independently review the health check"
 swarm run "Review the changes" --agents builder,auditor --dry-run
 ```
 
 Inside the Ink TUI:
-- **View Tabs (`Dashboard`, `Diff`, `Board`, `Inbox`, `Doctor`):** Switch views anytime (`Ctrl+G` Diff, `Ctrl+B` Board, `Ctrl+A` Inbox, `Ctrl+D` Doctor, `Esc` back to Dashboard).
+- **View Tabs (`Dashboard`, `Diff`, `Board`, `Inbox`, `Models`, `Doctor`):** Switch views anytime (`Ctrl+G` Diff, `Ctrl+B` Board, `Ctrl+A` Inbox, `Ctrl+P` Models, `Ctrl+D` Doctor, `Esc` back to Dashboard).
+- **Model-First Picker (`Ctrl+P` / `/model`):** Opens directly on a unified scrollable list of live models across all installed CLIs (`↑`/`↓` + `Enter` switches your active model & CLI harness in `swarm.yaml`, `r` refreshes). Press `←`/`→`/`Tab` to customize individual swarm roles (`architect`, `builder`, `auditor`), or type `/model <model|cli:model>` or `/model <role> <model|default>`. Active models appear in the header and agent cards.
 - **Conversational Activity Stream & Markdown:** Live streamed user prompts, formatted Markdown agent responses, tool call badges (`Ctrl+O` folds/expands tool calls), and `PageUp`/`PageDown` scrollback (`/clear` resets the stream).
 - **Composer Autocomplete & Cursor Editing:** Typing `/` pops up slash-command suggestions and typing `@` opens a fuzzy `@file` picker (`↑`/`↓` select, `Tab` apply, `Esc` dismiss, `←`/`→`/`Ctrl+W`/`Ctrl+U` cursor editing).
 - **Live Agent Dashboard:** Tracks `IDLE`, `STARTING`, `WORKING`, `BLOCKED`, `REVIEWING`, `DONE`, and `FAILED` states per agent plus live output tails (`Tab` cycles focused agent when autocomplete is closed).
@@ -67,7 +69,8 @@ swarm integrate agy --global
 Once installed:
 - **Claude Code:** Uses `.mcp.json` (`swarm-orchestrator`) plus `/swarm`, `/swarm-diff`, `/swarm-merge`, and `/swarm-doctor` slash commands in `.claude/commands/`.
 - **Antigravity (`agy`):** Loads the `swarmcli` plugin (`plugin.json`, `mcp_config.json`, `skills/swarmcli/SKILL.md`).
-- **Host MCP Tools (`swarm-orchestrator`):** `swarm_plan`, `swarm_run`, `swarm_solo`, `swarm_board`, `swarm_diff`, `swarm_verify`, `swarm_merge` (defaults to `dry_run: true`, requires `confirm: true` to apply), `swarm_doctor_status`, and `swarm_doctor_control`.
+- **Model-First Multi-Model `/swarm` (Zero Config):** Calling `/swarm` inside Claude Code or `agy` calls `swarm_roster_options` to show your **Last used** lineup for 1-click reuse alongside presets and disk-cached live models from installed CLIs (`claude`, `codex`, `agy`, `gemini`) — or pass `/swarm --last <task>` or `/swarm --models astra,neon <task>`. Selected models run collaboratively in isolated worktrees on the shared blackboard without needing `swarm.yaml` or `default_agent`, and return a full handoff report (`handoffSummary`, per-model `output`, shared blackboard `learnings`, `reviews`, and `unifiedDiff` readiness) straight back into your active session.
+- **Host MCP Tools (`swarm-orchestrator`):** `swarm_roster_options`, `swarm_plan`, `swarm_run`, `swarm_solo`, `swarm_list_models`, `swarm_set_model`, `swarm_board`, `swarm_diff`, `swarm_verify`, `swarm_merge` (defaults to `dry_run: true`, requires `confirm: true` to apply), `swarm_doctor_status`, and `swarm_doctor_control`.
 - **Recursion Guard:** Worker CLIs spawned by `swarm` receive only the worker Blackboard MCP server (`swarm-blackboard`), run Claude with `--strict-mcp-config`, and carry `SWARM_WORKER_AGENT` / `SWARM_NESTING_DEPTH` so `swarm_run` / `swarm_solo` refuse recursive swarm-inside-swarm calls.
 
 An ordinary query launches one local CLI in the current checkout. Within the master prompt, `/swarm <task>` starts the configured team. Entering `/swarm` alone reuses your last task. The solo agent can suggest that command. Each new turn defaults to solo. The prompt keeps up to 24,000 characters of recent solo conversation in memory. Enter `/exit` to finish.

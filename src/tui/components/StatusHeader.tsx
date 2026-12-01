@@ -1,5 +1,6 @@
 import { basename } from 'node:path';
 import { Box, Text } from 'ink';
+import { resolveConfiguredAgentName } from '../../config/schema.js';
 import type { TuiState, TuiViewMode } from '../state.js';
 import { sanitizeTerminalText as clean } from '../sanitize.js';
 
@@ -13,11 +14,23 @@ export function StatusHeader({ state }: StatusHeaderProps) {
   const reviewingCount = state.agents.filter((a) => a.status === 'reviewing').length;
   const doneCount = state.agents.filter((a) => a.status === 'completed').length;
 
+  const defaultSummary = (() => {
+    try {
+      const name = resolveConfiguredAgentName(state.config);
+      const agent = state.config.agents[name];
+      const model = agent?.model ?? 'default';
+      return agent ? `${model} [${agent.cli}]` : name;
+    } catch {
+      return state.config.default_agent;
+    }
+  })();
+
   const tabs: Array<{ mode: TuiViewMode; label: string }> = [
     { mode: 'dashboard', label: 'Dashboard' },
     { mode: 'diff', label: 'Diff' },
     { mode: 'blackboard', label: 'Board' },
     { mode: 'inbox', label: `Inbox(${state.inbox.length})` },
+    { mode: 'models', label: 'Models' },
     { mode: 'doctor', label: 'Doctor' },
   ];
 
@@ -43,6 +56,7 @@ export function StatusHeader({ state }: StatusHeaderProps) {
           <Text color={state.runPhase === 'idle' ? 'gray' : 'green'}>
             [{state.runPhase.toUpperCase()}]
           </Text>
+          <Text dimColor>model:{clean(defaultSummary)}</Text>
           <Text dimColor>triage:{state.config.triage.mode}</Text>
         </Box>
       </Box>

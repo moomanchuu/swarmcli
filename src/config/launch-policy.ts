@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import type { SwarmConfig } from './schema.js';
 
-const builtins = ['claude', 'codex', 'gemini'];
+const builtins = ['claude', 'codex', 'gemini', 'agy'];
 
 export function validateReadOnlyArgs(args: string[]): void {
   for (let index = 0; index < args.length; index++) {
@@ -21,7 +21,7 @@ export function validateReadOnlyArgs(args: string[]): void {
 function fingerprint(config: SwarmConfig): string {
   const entries = Object.entries(config.agents).sort(([a], [b]) => a.localeCompare(b));
   const launchers = entries.map(([name, agent]) =>
-    [name, agent.cli, agent.args, agent.permissions, agent.driver, agent.stage, agent.timeout_ms]);
+    [name, agent.cli, agent.model ?? null, agent.args, agent.permissions, agent.driver, agent.stage, agent.timeout_ms]);
   return JSON.stringify({git: config.git, verify: config.verify, launchers});
 }
 
@@ -96,6 +96,7 @@ export function providerEnv(cli: string, root: string): Record<string,string> {
     claude: ['ANTHROPIC_API_KEY','CLAUDE_CODE_OAUTH_TOKEN'],
     codex: ['OPENAI_API_KEY','CODEX_HOME'],
     gemini: ['GEMINI_API_KEY','GOOGLE_API_KEY','GOOGLE_CLOUD_PROJECT','GOOGLE_CLOUD_LOCATION','GOOGLE_APPLICATION_CREDENTIALS'],
+    agy: ['GEMINI_API_KEY','GOOGLE_API_KEY','GOOGLE_CLOUD_PROJECT','GOOGLE_CLOUD_LOCATION','GOOGLE_APPLICATION_CREDENTIALS'],
   };
   for (const key of [...common, ...(credentials[basename(cli)] ?? [])]) {
     if (process.env[key]) env[key] = process.env[key]!;

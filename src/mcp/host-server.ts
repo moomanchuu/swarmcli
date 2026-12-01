@@ -4,7 +4,31 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { checkLaunchTrust, executablePath } from '../config/launch-policy.js';
-import { loadSwarmConfig, parseSwarmConfig, type SwarmConfig } from '../config/schema.js';
+import {
+  discoverAllInstalledModels,
+  discoverModelsForCli,
+  normalizeModelSetting,
+  normalizeProviderName,
+  parseQualifiedModelInput,
+} from '../config/models.js';
+import {
+  applyModelOverrides,
+  loadSwarmConfig,
+  parseSwarmConfig,
+  resolveConfiguredAgentName,
+  resolveTargetForCliModel,
+  updateSwarmConfigFile,
+  type SwarmConfig,
+} from '../config/schema.js';
+import {
+  buildAdHocSwarmConfig,
+  buildRosterOptions,
+  discoverAllInstalledModelsCached,
+  loadRosterHistory,
+  recordRosterSelection,
+  resolveRosterSpecs,
+  type RosterEntry,
+} from '../config/roster.js';
 import { BlackboardService } from '../db/blackboard.js';
 import { checkoutRoot, openBlackboardDb, repositoryRoot, resolveDbPath, worktreeSession } from '../db/client.js';
 import { ProcessRegistry } from '../db/processes.js';
@@ -20,7 +44,7 @@ import {
   type MergeGateState,
   type WorktreeVerificationResult,
 } from '../gates/index.js';
-import { SwarmRunner } from '../runner/orchestrator.js';
+import { SwarmRunner, type SwarmRunResult } from '../runner/orchestrator.js';
 import { runSolo, soloAgent, soloArgs } from '../runner/solo.js';
 import { triageTask } from '../triage/router.js';
 
@@ -53,6 +77,84 @@ function jsonToolResponse(payload: unknown, isError = false) {
 function formatToolError(error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
   return jsonToolResponse({ ok: false, error: message }, true);
+}
+
+function summarizeAgentOutput(
+  output: string,
+  maxChars = 4000,
+): { text: string; truncated: boolean; totalChars: number } {
+  const totalChars = output.length;
+  if (totalChars <= maxChars) {
+    return { text: output, truncated: false, totalChars };
+  }
+  return {
+    text: `... (truncated earlier ${totalChars - maxChars} chars)\n${output.slice(-maxChars)}`,
+    truncated: true,
+    totalChars,
+  };
+}
+
+function buildSwarmHandoffSummary(input: {
+  config: SwarmConfig;
+  result: SwarmRunResult;
+}): string {
+  const lines: string[] = [`### Swarm Handoff (${input.result.runId})`, ''];
+  lines.push('**Participants:**');
+  for (const agent of input.result.agents) {
+    const cfg = input.config.agents[agent.agentName];
+    const modelTag = cfg
+      ? `${cfg.cli}${cfg.model ? `:${cfg.model}` : ':default'}`
+      : 'unknown';
+    const statusText = agent.error
+      ? `FAILED (${agent.error})`
+      : `exit ${agent.exit.code ?? 0}`;
+    const filesText =
+      agent.diff.changedFiles.length > 0
+        ? ` — files: ${agent.diff.changedFiles.join(', ')}`
+        : ' — no file changes';
+    lines.push(`- **${agent.agentName}** (\`${modelTag}\`): ${statusText}${filesText}`);
+  }
+
+  const learnings = input.result.board.learnings;
+  if (learnings.length > 0) {
+    lines.push('', '**Blackboard Learnings:**');
+    for (const l of learnings.slice(0, 20)) {
+      const filesSuffix = l.files.length > 0 ? ` (${l.files.join(', ')})` : '';
+      lines.push(`- [${l.category}] **${l.agentId}**: ${l.note}${filesSuffix}`);
+    }
+    if (learnings.length > 20) {
+      lines.push(`- ... and ${learnings.length - 20} more learning(s).`);
+    }
+  }
+
+  const reviews = input.result.board.reviews;
+  if (reviews.length > 0) {
+    lines.push('', '**Reviews:**');
+    for (const r of reviews) {
+      const feedbackSuffix = r.feedback ? ` — ${r.feedback}` : '';
+      lines.push(
+        `- ${r.requesterAgent} -> ${r.targetAgent}: **${r.status}** (round ${r.round}/${r.maxRounds})${feedbackSuffix}`,
+      );
+    }
+  }
+
+  const openEscalations = input.result.board.escalations.filter(
+    (e) => e.status === 'open',
+  );
+  if (openEscalations.length > 0) {
+    lines.push('', '**Open Escalations:**');
+    for (const e of openEscalations) {
+      lines.push(`- #${e.id} (**${e.agentId}**): ${e.question}`);
+    }
+  }
+
+  const readiness = input.result.unifiedDiff
+    ? input.result.unifiedDiff.readyToMerge
+      ? 'ready'
+      : `blocked (${input.result.unifiedDiff.blockReasons.join('; ')})`
+    : 'not computed';
+  lines.push('', `**Merge Readiness:** ${readiness}`);
+  return lines.join('\n');
 }
 
 /**
@@ -165,6 +267,103 @@ export function createHostMcpServer(
     return null;
   };
 
+  const resolveSwarmExecutionConfig = async (
+    ctx: { config: SwarmConfig },
+    input: {
+      models?: string[] | Record<string, string>;
+      useLastRoster?: boolean;
+      agents?: string[];
+    },
+  ): Promise<{
+    config: SwarmConfig;
+    agentNames?: string[];
+    rosterEntries?: RosterEntry[];
+  }> => {
+    if (Array.isArray(input.models)) {
+      const discovery = await discoverAllInstalledModelsCached({ env: serverEnv });
+      const entries = resolveRosterSpecs(input.models, discovery);
+      const built = buildAdHocSwarmConfig(ctx.config, entries);
+      return {
+        config: built.config,
+        agentNames: built.agentNames,
+        rosterEntries: entries,
+      };
+    }
+    if (input.useLastRoster) {
+      const history = loadRosterHistory({ env: serverEnv });
+      if (!history.lastUsed) {
+        throw new Error(
+          'No previous swarm model lineup saved. Call swarm_roster_options and pass models.',
+        );
+      }
+      const entries = history.lastUsed.entries;
+      const built = buildAdHocSwarmConfig(ctx.config, entries);
+      return {
+        config: built.config,
+        agentNames: built.agentNames,
+        rosterEntries: entries,
+      };
+    }
+    if (input.models) {
+      return {
+        config: applyModelOverrides(ctx.config, { models: input.models }),
+        agentNames: input.agents,
+      };
+    }
+    return {
+      config: ctx.config,
+      agentNames: input.agents,
+    };
+  };
+
+  server.registerTool(
+    'swarm_roster_options',
+    {
+      description:
+        'List disk-cached discovered models across installed CLIs, ready-to-pick presets, and the last used / recent model lineups for prompting which models to plug into a swarm.',
+      inputSchema: {
+        host: z
+          .enum(['claude', 'agy', 'codex', 'gemini', 'standalone'])
+          .optional()
+          .describe('Host CLI calling the swarm (places external models before the host CLI).'),
+        refresh: z
+          .boolean()
+          .optional()
+          .describe('Bypass the disk model cache and re-query installed CLIs.'),
+        repo_root: z.string().optional().describe('Optional repository path override.'),
+        config_path: z.string().optional().describe('Optional path to swarm.yaml.'),
+      },
+    },
+    async ({ host, refresh, repo_root, config_path }) => {
+      try {
+        resolveContext(repo_root, config_path);
+        const discovery = await discoverAllInstalledModelsCached({
+          env: serverEnv,
+          refresh,
+        });
+        const history = loadRosterHistory({ env: serverEnv });
+        const { availableModels, presets } = buildRosterOptions({
+          host,
+          discovery,
+          history,
+        });
+        return jsonToolResponse({
+          ok: true,
+          host: host ?? 'standalone',
+          fromCache: discovery.fromCache,
+          cacheUpdatedAt: discovery.updatedAt,
+          installedClis: discovery.installedClis,
+          lastUsed: history.lastUsed,
+          recentRosters: history.recent,
+          presets,
+          availableModels,
+        });
+      } catch (error) {
+        return formatToolError(error);
+      }
+    },
+  );
+
   server.registerTool(
     'swarm_plan',
     {
@@ -175,24 +374,50 @@ export function createHostMcpServer(
         mode: z.enum(['auto', 'solo', 'swarm']).optional().describe('Override triage mode.'),
         agents: z.array(z.string().min(1)).optional().describe('Explicit subset of agent names for a swarm.'),
         agent: z.string().min(1).optional().describe('Explicit solo agent name.'),
+        model: z.string().optional().describe('Optional one-off model override for solo route (use "default" to clear).'),
+        models: z
+          .union([z.array(z.string().min(1)).min(1), z.record(z.string().min(1), z.string())])
+          .optional()
+          .describe('Array of models/CLIs to plug into an ad-hoc swarm, or per-agent model overrides.'),
+        use_last_roster: z
+          .boolean()
+          .optional()
+          .describe('Reuse the most recently used multi-model swarm lineup.'),
         driver: z.enum(['auto', 'acp', 'pty']).optional().describe('Override agent driver mode.'),
         repo_root: z.string().optional().describe('Optional repository path override.'),
         config_path: z.string().optional().describe('Optional path to swarm.yaml.'),
       },
     },
-    async ({ prompt, mode, agents, agent, driver, repo_root, config_path }) => {
+    async ({ prompt, mode, agents, agent, model, models, use_last_roster, driver, repo_root, config_path }) => {
       try {
         const ctx = resolveContext(repo_root, config_path);
+        const {
+          config: effectiveConfig,
+          agentNames: resolvedAgents,
+          rosterEntries,
+        } = await resolveSwarmExecutionConfig(ctx, {
+          models,
+          useLastRoster: use_last_roster,
+          agents,
+        });
+        const adHocMode = Array.isArray(models) || Boolean(use_last_roster);
         const decision = triageTask({
           query: prompt,
-          config: ctx.config,
-          explicitSwarmFlag: mode === 'swarm',
-          explicitAgents: agents,
-          explicitSoloAgent: mode === 'solo' ? agent ?? ctx.config.default_agent : agent,
+          config: effectiveConfig,
+          explicitSwarmFlag: adHocMode || mode === 'swarm',
+          explicitAgents: resolvedAgents,
+          explicitSoloAgent:
+            !adHocMode && mode === 'solo'
+              ? agent ?? effectiveConfig.default_agent
+              : agent,
         });
 
-        if (decision.route === 'solo' && mode !== 'swarm') {
-          const selected = soloAgent(ctx.config, decision.suggestedAgents[0]);
+        if (!adHocMode && decision.route === 'solo' && mode !== 'swarm') {
+          const baseSelected = soloAgent(effectiveConfig, decision.suggestedAgents[0]);
+          const selected =
+            model !== undefined
+              ? { ...baseSelected, model: normalizeModelSetting(model) }
+              : baseSelected;
           const args = soloArgs(selected, decision.prompt, '');
           return jsonToolResponse({
             ok: true,
@@ -201,6 +426,7 @@ export function createHostMcpServer(
             plan: {
               agent: selected.name,
               cli: selected.cli,
+              model: selected.model ?? null,
               executable: executablePath(selected.cli, ctx.repoRoot),
               args,
               permissions: selected.permissions,
@@ -211,17 +437,21 @@ export function createHostMcpServer(
 
         const runner = new SwarmRunner({
           repoRoot: ctx.repoRoot,
-          config: ctx.config,
+          config: effectiveConfig,
           dbPath: ctx.dbPath,
         });
         const plan = runner.planRun({
           prompt: decision.prompt,
-          agentNames: agents && agents.length > 0 ? agents : decision.suggestedAgents,
+          agentNames:
+            resolvedAgents && resolvedAgents.length > 0
+              ? resolvedAgents
+              : decision.suggestedAgents,
           driverOverride: driver,
         });
         return jsonToolResponse({
           ok: true,
           route: 'swarm',
+          ...(rosterEntries ? { roster: rosterEntries } : {}),
           decision,
           plan,
         });
@@ -235,10 +465,18 @@ export function createHostMcpServer(
     'swarm_run',
     {
       description:
-        'Execute a multi-agent SwarmCLI run across isolated Git worktrees using configured agent CLIs (claude, codex, gemini, etc.). Refuses recursive calls from inside a worker.',
+        'Execute a multi-agent collaborative SwarmCLI run across isolated Git worktrees (using either ad-hoc selected models or swarm.yaml agents) and return a full handoff summary, outputs, blackboard learnings/reviews, and diff status. Refuses recursive calls from inside a worker.',
       inputSchema: {
         prompt: z.string().min(1).describe('Task prompt for the multi-agent team.'),
         agents: z.array(z.string().min(1)).optional().describe('Subset of configured agents to launch.'),
+        models: z
+          .union([z.array(z.string().min(1)).min(1), z.record(z.string().min(1), z.string())])
+          .optional()
+          .describe('Direct list of models/CLIs for an ad-hoc multi-model swarm (no swarm.yaml required), or per-agent model overrides.'),
+        use_last_roster: z
+          .boolean()
+          .optional()
+          .describe('Reuse the most recently used multi-model swarm lineup.'),
         driver: z.enum(['auto', 'acp', 'pty']).optional().describe('Driver mode override.'),
         keep_worktrees: z.boolean().optional().describe('Keep temporary agent worktrees after run completes.'),
         dry_run: z.boolean().optional().describe('If true, return the planned worktrees/args without launching CLIs.'),
@@ -248,15 +486,24 @@ export function createHostMcpServer(
         db_path: z.string().optional().describe('Optional path to SQLite blackboard DB.'),
       },
     },
-    async ({ prompt, agents, driver, keep_worktrees, dry_run, run_id, repo_root, config_path, db_path }) => {
+    async ({ prompt, agents, models, use_last_roster, driver, keep_worktrees, dry_run, run_id, repo_root, config_path, db_path }) => {
       const blocked = guardOrError();
       if (blocked) return blocked;
 
       try {
         const ctx = resolveContext(repo_root, config_path, db_path);
+        const {
+          config: effectiveConfig,
+          agentNames: resolvedAgents,
+          rosterEntries,
+        } = await resolveSwarmExecutionConfig(ctx, {
+          models,
+          useLastRoster: use_last_roster,
+          agents,
+        });
         const runner = new SwarmRunner({
           repoRoot: ctx.repoRoot,
-          config: ctx.config,
+          config: effectiveConfig,
           dbPath: ctx.dbPath,
           runId: run_id,
         });
@@ -264,18 +511,29 @@ export function createHostMcpServer(
         if (dry_run) {
           const plan = runner.planRun({
             prompt,
-            agentNames: agents,
+            agentNames: resolvedAgents,
             driverOverride: driver,
           });
-          return jsonToolResponse({ ok: true, dryRun: true, plan });
+          return jsonToolResponse({
+            ok: true,
+            dryRun: true,
+            ...(rosterEntries ? { roster: rosterEntries } : {}),
+            plan,
+          });
         }
 
-        const selectedNames = agents && agents.length > 0 ? agents : Object.keys(ctx.config.agents);
-        checkLaunchTrust(ctx.repoRoot, ctx.config, selectedNames, true);
+        const selectedNames =
+          resolvedAgents && resolvedAgents.length > 0
+            ? resolvedAgents
+            : Object.keys(effectiveConfig.agents);
+        checkLaunchTrust(ctx.repoRoot, effectiveConfig, selectedNames, true);
+        if (rosterEntries) {
+          recordRosterSelection(rosterEntries, { env: serverEnv });
+        }
 
         const result = await runner.run({
           prompt,
-          agentNames: agents,
+          agentNames: resolvedAgents,
           driverOverride: driver,
           keepWorktrees: keep_worktrees,
         });
@@ -285,17 +543,50 @@ export function createHostMcpServer(
           runId: result.runId,
           dbPath: result.dbPath,
           worktreesCleaned: result.worktreesCleaned,
-          agents: result.agents.map((agent) => ({
-            agentName: agent.agentName,
-            driverKind: agent.driverKind,
-            branch: agent.worktree.branch,
-            worktreePath: agent.worktree.path,
-            changedFiles: agent.diff.changedFiles,
-            exitCode: agent.exit.code,
-            signal: agent.exit.signal,
-            error: agent.error,
-          })),
+          ...(rosterEntries ? { roster: rosterEntries } : {}),
+          handoffSummary: buildSwarmHandoffSummary({
+            config: effectiveConfig,
+            result,
+          }),
+          agents: result.agents.map((agent) => {
+            const cfg = effectiveConfig.agents[agent.agentName];
+            const out = summarizeAgentOutput(agent.output);
+            return {
+              agentName: agent.agentName,
+              cli: cfg?.cli ?? null,
+              model: cfg?.model ?? null,
+              driverKind: agent.driverKind,
+              branch: agent.worktree.branch,
+              worktreePath: agent.worktree.path,
+              changedFiles: agent.diff.changedFiles,
+              diffStat: agent.diff.stat,
+              exitCode: agent.exit.code,
+              signal: agent.exit.signal,
+              output: out.text,
+              outputTruncated: out.truncated,
+              error: agent.error,
+            };
+          }),
           boardTotals: result.board.totals,
+          learnings: result.board.learnings.map((l) => ({
+            id: l.id,
+            agentId: l.agentId,
+            category: l.category,
+            note: l.note,
+            files: l.files,
+            createdAt: l.createdAt,
+          })),
+          reviews: result.board.reviews.map((r) => ({
+            id: r.id,
+            requesterAgent: r.requesterAgent,
+            targetAgent: r.targetAgent,
+            branch: r.branch,
+            status: r.status,
+            summary: r.summary,
+            feedback: r.feedback,
+            round: r.round,
+            maxRounds: r.maxRounds,
+          })),
           openEscalations: result.board.escalations.filter((e) => e.status === 'open'),
           unifiedDiff: result.unifiedDiff
             ? {
@@ -321,18 +612,23 @@ export function createHostMcpServer(
       inputSchema: {
         prompt: z.string().min(1).describe('Task prompt for the solo agent.'),
         agent: z.string().optional().describe('Configured agent name (defaults to default_agent in swarm.yaml).'),
+        model: z.string().optional().describe('Optional one-off model override (use "default" to clear).'),
         dry_run: z.boolean().optional().describe('If true, return the resolved command/args without running.'),
         repo_root: z.string().optional().describe('Optional repository path override.'),
         config_path: z.string().optional().describe('Optional path to swarm.yaml.'),
       },
     },
-    async ({ prompt, agent, dry_run, repo_root, config_path }) => {
+    async ({ prompt, agent, model, dry_run, repo_root, config_path }) => {
       const blocked = guardOrError();
       if (blocked) return blocked;
 
       try {
         const ctx = resolveContext(repo_root, config_path);
-        const selected = soloAgent(ctx.config, agent);
+        const baseSelected = soloAgent(ctx.config, agent);
+        const selected =
+          model !== undefined
+            ? { ...baseSelected, model: normalizeModelSetting(model) }
+            : baseSelected;
         const args = soloArgs(selected, prompt, '');
         if (dry_run) {
           return jsonToolResponse({
@@ -340,6 +636,7 @@ export function createHostMcpServer(
             dryRun: true,
             agent: selected.name,
             cli: selected.cli,
+            model: selected.model ?? null,
             executable: executablePath(selected.cli, ctx.repoRoot),
             args,
             cwd: ctx.repoRoot,
@@ -354,6 +651,7 @@ export function createHostMcpServer(
           {
             ok: result.code === 0 && !result.aborted,
             agent: selected.name,
+            model: selected.model ?? null,
             code: result.code,
             aborted: result.aborted,
             output: result.output,
@@ -361,6 +659,147 @@ export function createHostMcpServer(
           },
           result.code !== 0,
         );
+      } catch (error) {
+        return formatToolError(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'swarm_list_models',
+    {
+      description:
+        'List available models discovered across installed CLIs (model-first), active default model, and per-role SwarmCLI agent configs.',
+      inputSchema: {
+        refresh: z.boolean().optional().describe('Bypass the in-process cache and re-query the installed CLIs.'),
+        repo_root: z.string().optional().describe('Optional repository path override.'),
+        config_path: z.string().optional().describe('Optional path to swarm.yaml.'),
+      },
+    },
+    async ({ refresh, repo_root, config_path }) => {
+      try {
+        const ctx = resolveContext(repo_root, config_path);
+        const resolvedDefaultAgent = (() => {
+          try {
+            return resolveConfiguredAgentName(ctx.config);
+          } catch {
+            return null;
+          }
+        })();
+        const unified = await discoverAllInstalledModels({ refresh, env: serverEnv });
+        const uniqueAgentClis = [...new Set(Object.values(ctx.config.agents).map((cfg) => cfg.cli))];
+        const extraClis = uniqueAgentClis.filter((cli) => !unified.byCli[cli]);
+        const extraDiscovered = await Promise.all(
+          extraClis.map((cli) => discoverModelsForCli(cli, { refresh, env: serverEnv })),
+        );
+        const discoveredByCli = new Map(Object.entries(unified.byCli));
+        extraClis.forEach((cli, idx) => discoveredByCli.set(cli, extraDiscovered[idx]!));
+
+        const agents = Object.entries(ctx.config.agents).map(([name, cfg]) => {
+          const info = discoveredByCli.get(cfg.cli);
+          return {
+            agentName: name,
+            cli: cfg.cli,
+            provider: normalizeProviderName(cfg.cli),
+            model: cfg.model ?? null,
+            permissions: cfg.permissions,
+            availableModels: info?.models ?? [],
+            modelSource: info?.source ?? 'none',
+            ...(info?.error ? { discoveryError: info.error } : {}),
+          };
+        });
+        return jsonToolResponse({
+          ok: true,
+          configPath: ctx.configPath,
+          configExists: existsSync(ctx.configPath),
+          defaultAgent: ctx.config.default_agent,
+          resolvedDefaultAgent,
+          installedClis: unified.installedClis,
+          availableModels: unified.choices,
+          agents,
+        });
+      } catch (error) {
+        return formatToolError(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    'swarm_set_model',
+    {
+      description:
+        'Set or clear the active model (model-first via model + cli or cli:model, or per-role via agent) and/or switch default_agent in swarm.yaml.',
+      inputSchema: {
+        agent: z.string().min(1).optional().describe('Configured role name to update (omit for model-first default selection).'),
+        cli: z.string().min(1).optional().describe('CLI harness for model-first selection (claude|codex|agy|gemini).'),
+        model: z.union([z.string(), z.null()]).optional().describe('Model identifier (or cli:model), or null/"default" to clear back to CLI default.'),
+        default_agent: z.string().min(1).optional().describe('Optional new default_agent name or CLI name.'),
+        persist: z.boolean().optional().describe('Persist changes to swarm.yaml (default true).'),
+        repo_root: z.string().optional().describe('Optional repository path override.'),
+        config_path: z.string().optional().describe('Optional path to swarm.yaml.'),
+      },
+    },
+    async ({ agent, cli, model, default_agent, persist = true, repo_root, config_path }) => {
+      try {
+        if (model === undefined && default_agent === undefined && cli === undefined) {
+          throw new Error('Specify model, cli, and/or default_agent.');
+        }
+        const ctx = resolveContext(repo_root, config_path);
+        const qualified = typeof model === 'string' ? parseQualifiedModelInput(model) : undefined;
+        const effectiveCli = cli ?? qualified?.cli;
+        const effectiveModel = qualified ? qualified.model : model;
+
+        let targetAgent = agent;
+        let updateCliValue: string | undefined;
+        let nextDefaultAgent = default_agent;
+        if (!agent && effectiveCli) {
+          const target = resolveTargetForCliModel(ctx.config, effectiveCli);
+          targetAgent = target.agentName;
+          if (target.updateCli) updateCliValue = effectiveCli;
+          nextDefaultAgent ??= target.agentName;
+        } else if (cli && agent) {
+          updateCliValue = cli;
+        }
+
+        let nextConfig: SwarmConfig;
+        let resolvedAgent: string | undefined;
+        if (persist) {
+          const updated = updateSwarmConfigFile(ctx.configPath, {
+            agent: targetAgent,
+            ...(updateCliValue ? { cli: updateCliValue } : {}),
+            model: effectiveModel,
+            defaultAgent: nextDefaultAgent,
+            createIfMissing: true,
+          });
+          nextConfig = updated.config;
+          resolvedAgent = updated.resolvedAgent;
+        } else {
+          nextConfig = applyModelOverrides(ctx.config, {
+            agent: targetAgent,
+            ...(updateCliValue ? { cli: updateCliValue } : {}),
+            model: effectiveModel,
+            defaultAgent: nextDefaultAgent,
+          });
+          if (effectiveModel !== undefined || targetAgent !== undefined || updateCliValue !== undefined) {
+            resolvedAgent = resolveConfiguredAgentName(nextConfig, targetAgent);
+          }
+        }
+        const agents = Object.entries(nextConfig.agents).map(([name, cfg]) => ({
+          agentName: name,
+          cli: cfg.cli,
+          model: cfg.model ?? null,
+          permissions: cfg.permissions,
+        }));
+        return jsonToolResponse({
+          ok: true,
+          persisted: persist,
+          configPath: ctx.configPath,
+          defaultAgent: nextConfig.default_agent,
+          resolvedAgent: resolvedAgent ?? null,
+          cli: resolvedAgent ? (nextConfig.agents[resolvedAgent]?.cli ?? null) : null,
+          model: resolvedAgent ? (nextConfig.agents[resolvedAgent]?.model ?? null) : null,
+          agents,
+        });
       } catch (error) {
         return formatToolError(error);
       }

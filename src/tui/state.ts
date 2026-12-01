@@ -1,7 +1,22 @@
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { checkLaunchTrust } from '../config/launch-policy.js';
-import type { SwarmConfig } from '../config/schema.js';
+import { checkLaunchTrust, executablePath } from '../config/launch-policy.js';
+import {
+  discoverModelsForCli,
+  normalizeModelSetting,
+  normalizeProviderName,
+  parseQualifiedModelInput,
+  type DiscoveredModels,
+  type UnifiedModelDiscovery,
+} from '../config/models.js';
+import { discoverAllInstalledModelsCached } from '../config/roster.js';
+import {
+  applyModelOverrides,
+  resolveConfiguredAgentName,
+  resolveTargetForCliModel,
+  updateSwarmConfigFile,
+  type SwarmConfig,
+} from '../config/schema.js';
 import { BlackboardService, type BoardSnapshot } from '../db/blackboard.js';
 import { openBlackboardDb, resolveDbPath } from '../db/client.js';
 import { ProcessRegistry, type AgentProcessRecord } from '../db/processes.js';
@@ -42,6 +57,7 @@ export type DashboardAgentStatus =
 export interface AgentPaneState {
   agentName: string;
   cli: string;
+  model?: string;
   role: string;
   permissions: 'read-only' | 'read-write';
   stage: 'work' | 'review';
@@ -94,7 +110,15 @@ export type TuiFeedItem =
   | { id: number; kind: 'agent_output'; agentName: string; text: string; timestamp: string }
   | { id: number; kind: 'tool_call'; agentName: string; name: string; status: string; timestamp: string };
 
-export type TuiViewMode = 'dashboard' | 'diff' | 'blackboard' | 'inbox' | 'doctor';
+export type TuiViewMode = 'dashboard' | 'diff' | 'blackboard' | 'inbox' | 'doctor' | 'models';
+
+export interface ModelPickerOption {
+  value: string | null;
+  cli?: string;
+  label: string;
+  description: string;
+  isCurrent: boolean;
+}
 
 export interface TuiState {
   repoRoot: string;
@@ -106,6 +130,12 @@ export interface TuiState {
   lastTriage: TriageDecision | null;
   agents: AgentPaneState[];
   focusedAgentIndex: number;
+  modelPickerAgentIndex: number;
+  modelPickerOptionIndex: number;
+  discoveredModelsByCli: Record<string, DiscoveredModels>;
+  loadingModelsForCli: string | null;
+  unifiedModels: UnifiedModelDiscovery | null;
+  loadingUnifiedModels: boolean;
   viewMode: TuiViewMode;
   inbox: ApprovalInboxItem[];
   selectedInboxIndex: number;
@@ -122,12 +152,15 @@ export interface TuiState {
 export interface TuiControllerOptions {
   repoRoot: string;
   config: SwarmConfig;
+  configPath?: string;
   dbPath?: string;
   runId?: string;
   driverOverride?: DriverMode;
   keepWorktrees?: boolean;
   stallThresholdMs?: number;
   skipWatchdogTimer?: boolean;
+  discoverModels?: (cli: string, options?: { refresh?: boolean }) => Promise<DiscoveredModels>;
+  discoverAllModels?: (options?: { refresh?: boolean }) => Promise<UnifiedModelDiscovery>;
 }
 
 const MAX_OUTPUT_LINES = 120;
@@ -200,6 +233,7 @@ function createInitialAgentPanes(
     return {
       agentName,
       cli: cfg.cli,
+      ...(cfg.model ? { model: cfg.model } : {}),
       role: cfg.role,
       permissions: cfg.permissions,
       stage,
@@ -236,9 +270,17 @@ export class TuiController {
   >();
   private readonly recentEventsByAgent = new Map<string, LoggedAgentEvent[]>();
   private readonly driverOverride?: DriverMode;
+  private readonly configPath?: string;
   private readonly keepWorktrees: boolean;
   private readonly stallThresholdMs: number;
   private readonly configuredRunId?: string;
+  private readonly discoverModels: (
+    cli: string,
+    options?: { refresh?: boolean },
+  ) => Promise<DiscoveredModels>;
+  private readonly discoverAllModels: (
+    options?: { refresh?: boolean },
+  ) => Promise<UnifiedModelDiscovery>;
 
   private activeAbort: AbortController | null = null;
   private watchdogTimer: ReturnType<typeof setInterval> | null = null;
@@ -254,9 +296,13 @@ export class TuiController {
     const repoRoot = resolve(options.repoRoot);
     const dbPath = resolveDbPath(options.dbPath, repoRoot);
     this.driverOverride = options.driverOverride;
+    this.configPath = options.configPath;
     this.keepWorktrees = options.keepWorktrees ?? false;
     this.stallThresholdMs = options.stallThresholdMs ?? 60_000;
     this.configuredRunId = options.runId;
+    this.discoverModels = options.discoverModels ?? ((cli, opts) => discoverModelsForCli(cli, opts));
+    this.discoverAllModels =
+      options.discoverAllModels ?? ((opts) => discoverAllInstalledModelsCached(opts));
 
     const initialNotice = `Ready in ${repoRoot} (triage.mode=${options.config.triage.mode}). Type a task, /swarm, /doctor, or /help.`;
     const initialTimestamp = nowIso();
@@ -271,6 +317,12 @@ export class TuiController {
       lastTriage: null,
       agents: createInitialAgentPanes(repoRoot, options.config, options.driverOverride),
       focusedAgentIndex: 0,
+      modelPickerAgentIndex: -1,
+      modelPickerOptionIndex: 0,
+      discoveredModelsByCli: {},
+      loadingModelsForCli: null,
+      unifiedModels: null,
+      loadingUnifiedModels: false,
       viewMode: 'dashboard',
       inbox: [],
       selectedInboxIndex: 0,
@@ -543,6 +595,304 @@ export class TuiController {
     }
     this.state.focusedAgentIndex = index;
     this.emit();
+  }
+
+  private activeDefaultModelInfo(): { agentName?: string; cli?: string; model?: string } {
+    try {
+      const name = resolveConfiguredAgentName(this.state.config);
+      const agent = this.state.config.agents[name];
+      return {
+        agentName: name,
+        cli: agent ? normalizeProviderName(agent.cli) : undefined,
+        model: agent?.model,
+      };
+    } catch {
+      return {};
+    }
+  }
+
+  getModelPickerOptions(agentIndex = this.state.modelPickerAgentIndex): ModelPickerOption[] {
+    if (agentIndex === -1) {
+      const active = this.activeDefaultModelInfo();
+      const choices = this.state.unifiedModels?.choices ?? [];
+      const options: ModelPickerOption[] = choices.map((choice) => ({
+        value: choice.id,
+        cli: choice.cli,
+        label: choice.id
+          ? choice.label !== choice.id
+            ? `${choice.label} (${choice.id})`
+            : choice.id
+          : 'CLI default',
+        description: choice.id ? choice.description : `Let ${choice.cli} choose its default model`,
+        isCurrent:
+          choice.cli === active.cli && (choice.id ?? undefined) === active.model,
+      }));
+      if (active.cli && !options.some((opt) => opt.isCurrent)) {
+        options.unshift({
+          value: active.model ?? null,
+          cli: active.cli,
+          label: active.model ?? 'CLI default',
+          description: 'Active default configuration',
+          isCurrent: true,
+        });
+      }
+      return options;
+    }
+
+    const pane = this.state.agents[agentIndex];
+    if (!pane) return [];
+    const currentModel = this.state.config.agents[pane.agentName]?.model ?? pane.model;
+    const discovered = this.state.discoveredModelsByCli[pane.cli]?.models ?? [];
+    const options: ModelPickerOption[] = [
+      {
+        value: null,
+        label: 'CLI default',
+        description: `Let ${pane.cli} choose its default model`,
+        isCurrent: !currentModel,
+      },
+      ...discovered.map((m) => ({
+        value: m.id,
+        label: m.id,
+        description: m.label !== m.id ? m.label : m.description,
+        isCurrent: currentModel === m.id,
+      })),
+    ];
+    if (currentModel && !discovered.some((m) => m.id === currentModel)) {
+      options.push({
+        value: currentModel,
+        label: currentModel,
+        description: 'Configured / custom model',
+        isCurrent: true,
+      });
+    }
+    return options;
+  }
+
+  private syncModelPickerOptionIndex(agentIndex: number): void {
+    const options = this.getModelPickerOptions(agentIndex);
+    const currentIdx = options.findIndex((opt) => opt.isCurrent);
+    this.state.modelPickerOptionIndex = currentIdx >= 0 ? currentIdx : 0;
+  }
+
+  async loadUnifiedModels(refresh = false): Promise<void> {
+    if (!refresh && this.state.unifiedModels) {
+      return;
+    }
+    this.state.loadingUnifiedModels = true;
+    this.emit();
+    const result = await this.discoverAllModels({ refresh });
+    if (this.disposed) return;
+    this.state.unifiedModels = result;
+    this.state.discoveredModelsByCli = {
+      ...this.state.discoveredModelsByCli,
+      ...result.byCli,
+    };
+    this.state.loadingUnifiedModels = false;
+    if (this.state.viewMode === 'models' && this.state.modelPickerAgentIndex === -1) {
+      this.syncModelPickerOptionIndex(-1);
+    }
+    this.emit();
+  }
+
+  async loadModelsForCli(cli: string, refresh = false): Promise<void> {
+    if (!refresh && this.state.discoveredModelsByCli[cli]) {
+      return;
+    }
+    this.state.loadingModelsForCli = cli;
+    this.emit();
+    const result = await this.discoverModels(cli, { refresh });
+    if (this.disposed) return;
+    this.state.discoveredModelsByCli = {
+      ...this.state.discoveredModelsByCli,
+      [cli]: result,
+    };
+    if (this.state.loadingModelsForCli === cli) {
+      this.state.loadingModelsForCli = null;
+    }
+    const activePane = this.state.agents[this.state.modelPickerAgentIndex];
+    if (this.state.viewMode === 'models' && activePane?.cli === cli) {
+      this.syncModelPickerOptionIndex(this.state.modelPickerAgentIndex);
+    }
+    this.emit();
+  }
+
+  refreshModelPickerModels(): void {
+    if (this.state.modelPickerAgentIndex === -1) {
+      void this.loadUnifiedModels(true);
+      return;
+    }
+    const pane = this.state.agents[this.state.modelPickerAgentIndex];
+    if (!pane) return;
+    void this.loadModelsForCli(pane.cli, true);
+  }
+
+  openModelPicker(agentNameOrCli?: string): void {
+    if (this.state.agents.length === 0) {
+      this.pushMessage('warn', 'No agents configured in swarm.yaml.');
+      return;
+    }
+    let idx = -1;
+    if (agentNameOrCli) {
+      const matched = this.state.agents.findIndex(
+        (pane) => pane.agentName === agentNameOrCli || pane.cli === agentNameOrCli,
+      );
+      if (matched >= 0) idx = matched;
+    }
+    this.state.modelPickerAgentIndex = idx;
+    this.syncModelPickerOptionIndex(idx);
+    this.state.viewMode = 'models';
+    this.emit();
+    if (idx === -1) {
+      void this.loadUnifiedModels();
+    } else {
+      const selected = this.state.agents[idx];
+      if (selected) {
+        void this.loadModelsForCli(selected.cli);
+      }
+    }
+  }
+
+  moveModelPickerAgent(delta: number): void {
+    if (this.state.agents.length === 0) return;
+    // Cycle across [-1 (Default model-first), 0 .. agents.length - 1]
+    const total = this.state.agents.length + 1;
+    const shifted = this.state.modelPickerAgentIndex + 1;
+    const next = (((shifted + delta) % total) + total) % total - 1;
+    this.state.modelPickerAgentIndex = next;
+    this.syncModelPickerOptionIndex(next);
+    this.emit();
+    if (next === -1) {
+      void this.loadUnifiedModels();
+    } else {
+      const selected = this.state.agents[next];
+      if (selected) {
+        void this.loadModelsForCli(selected.cli);
+      }
+    }
+  }
+
+  moveModelPickerOption(delta: number): void {
+    const options = this.getModelPickerOptions();
+    if (options.length === 0) return;
+    const len = options.length;
+    this.state.modelPickerOptionIndex =
+      ((this.state.modelPickerOptionIndex + delta) % len + len) % len;
+    this.emit();
+  }
+
+  applySelectedModelPickerOption(): void {
+    const options = this.getModelPickerOptions();
+    const chosen = options[this.state.modelPickerOptionIndex];
+    if (!chosen) return;
+    if (this.state.modelPickerAgentIndex === -1) {
+      if (chosen.cli) {
+        this.selectDefaultModel(chosen.cli, chosen.value);
+      } else {
+        this.setAgentModel(undefined, chosen.value);
+      }
+      this.syncModelPickerOptionIndex(-1);
+      this.emit();
+      return;
+    }
+    const pane = this.state.agents[this.state.modelPickerAgentIndex];
+    if (!pane) return;
+    this.setAgentModel(pane.agentName, chosen.value);
+    this.syncModelPickerOptionIndex(this.state.modelPickerAgentIndex);
+    this.emit();
+  }
+
+  setSelectedPickerAgentAsDefault(): void {
+    if (this.state.modelPickerAgentIndex < 0) return;
+    const pane = this.state.agents[this.state.modelPickerAgentIndex];
+    if (!pane) return;
+    this.setDefaultAgent(pane.agentName);
+  }
+
+  private syncPanesWithConfig(config: SwarmConfig): void {
+    this.state.config = config;
+    this.state.agents = this.state.agents.map((pane) => {
+      const cfg = config.agents[pane.agentName];
+      if (!cfg) return pane;
+      const driverKind = resolveDriverKind({
+        agentName: pane.agentName,
+        cli: cfg.cli,
+        role: cfg.role,
+        permissions: cfg.permissions,
+        worktreePath: this.state.repoRoot,
+        repoRoot: this.state.repoRoot,
+        prompt: '',
+        dbPath: this.state.dbPath,
+        runId: this.state.activeRunId ?? '',
+        driverMode: this.driverOverride ?? cfg.driver,
+      });
+      const next: AgentPaneState = { ...pane, cli: cfg.cli, driverKind };
+      if (cfg.model) next.model = cfg.model;
+      else delete next.model;
+      return next;
+    });
+  }
+
+  selectDefaultModel(cli: string, modelInput: string | null): void {
+    const target = resolveTargetForCliModel(this.state.config, cli);
+    const normalized = normalizeModelSetting(modelInput);
+    const shouldPersist = Boolean(this.configPath && existsSync(this.configPath));
+    const nextConfig = shouldPersist
+      ? updateSwarmConfigFile(this.configPath!, {
+          agent: target.agentName,
+          ...(target.updateCli ? { cli } : {}),
+          model: normalized ?? null,
+          defaultAgent: target.agentName,
+        }).config
+      : applyModelOverrides(this.state.config, {
+          agent: target.agentName,
+          ...(target.updateCli ? { cli } : {}),
+          model: normalized ?? null,
+          defaultAgent: target.agentName,
+        });
+    this.syncPanesWithConfig(nextConfig);
+    const effectiveCli = nextConfig.agents[target.agentName]?.cli ?? cli;
+    this.pushMessage(
+      'info',
+      `Active default model: ${normalized ?? 'CLI default'} [${effectiveCli}] (role: ${target.agentName}${shouldPersist ? ', saved to swarm.yaml' : ''}).`,
+    );
+  }
+
+  setAgentModel(agentTarget: string | undefined, modelInput: string | null): void {
+    const resolved = resolveConfiguredAgentName(this.state.config, agentTarget);
+    const normalized = normalizeModelSetting(modelInput);
+    const shouldPersist = Boolean(this.configPath && existsSync(this.configPath));
+    const nextConfig = shouldPersist
+      ? updateSwarmConfigFile(this.configPath!, {
+          agent: resolved,
+          model: normalized ?? null,
+        }).config
+      : applyModelOverrides(this.state.config, {
+          agent: resolved,
+          model: normalized ?? null,
+        });
+    this.syncPanesWithConfig(nextConfig);
+    const cli = nextConfig.agents[resolved]?.cli ?? resolved;
+    this.pushMessage(
+      'info',
+      `Set model for ${resolved} (${cli}) to ${normalized ?? 'CLI default'}${shouldPersist ? ' (saved to swarm.yaml)' : ''}.`,
+    );
+  }
+
+  setDefaultAgent(agentTarget: string): void {
+    const resolved = resolveConfiguredAgentName(this.state.config, agentTarget);
+    const shouldPersist = Boolean(this.configPath && existsSync(this.configPath));
+    const nextConfig = shouldPersist
+      ? updateSwarmConfigFile(this.configPath!, {
+          defaultAgent: resolved,
+        }).config
+      : applyModelOverrides(this.state.config, {
+          defaultAgent: resolved,
+        });
+    this.syncPanesWithConfig(nextConfig);
+    this.pushMessage(
+      'info',
+      `Set default_agent to ${resolved}${shouldPersist ? ' (saved to swarm.yaml)' : ''}.`,
+    );
   }
 
   enqueuePermission(
@@ -963,8 +1313,42 @@ export class TuiController {
       case 'help':
         this.pushMessage(
           'info',
-          'Commands: /swarm <task>, /solo <task>, /board, /diff, /doctor [status|stop <target>|fix], /approve [perm-id], /deny [perm-id], /resolve <id> <answer>, /clear, /exit. Keys: Tab complete/next agent, Ctrl+G diff, Ctrl+B board, Ctrl+A inbox, Ctrl+D doctor, Ctrl+O fold tools, PageUp/PageDown scroll, Esc back, Ctrl+C cancel/exit',
+          'Commands: /swarm <task>, /solo <task>, /model [agent] [model|default], /board, /diff, /doctor [status|stop <target>|fix], /approve [perm-id], /deny [perm-id], /resolve <id> <answer>, /clear, /exit. Keys: Tab complete/next agent, Ctrl+G diff, Ctrl+B board, Ctrl+A inbox, Ctrl+D doctor, Ctrl+P models, Ctrl+O fold tools, PageUp/PageDown scroll, Esc back, Ctrl+C cancel/exit',
         );
+        return 'continue';
+
+      case 'model':
+        try {
+          if (command.args.length === 0) {
+            this.openModelPicker();
+          } else if (
+            command.args.length === 1 &&
+            Object.prototype.hasOwnProperty.call(this.state.config.agents, command.args[0]!)
+          ) {
+            this.openModelPicker(command.args[0]!);
+          } else if (command.args.length === 1) {
+            const parsed = parseQualifiedModelInput(command.args[0]!);
+            if (parsed.cli) {
+              this.selectDefaultModel(parsed.cli, parsed.model);
+            } else {
+              const matches = (this.state.unifiedModels?.choices ?? []).filter(
+                (choice) => choice.id === parsed.model && parsed.model !== null,
+              );
+              const distinctClis = [...new Set(matches.map((m) => m.cli))];
+              if (distinctClis.length === 1) {
+                this.selectDefaultModel(distinctClis[0]!, parsed.model);
+              } else {
+                this.setAgentModel(undefined, command.args[0]!);
+              }
+            }
+          } else if (command.args.length === 2) {
+            this.setAgentModel(command.args[0]!, command.args[1]!);
+          } else {
+            this.pushMessage('warn', 'Usage: /model [agent] [model|default]');
+          }
+        } catch (error) {
+          this.pushMessage('error', errorText(error));
+        }
         return 'continue';
 
       case 'board':
@@ -1183,7 +1567,31 @@ export class TuiController {
     prompt: string,
     agentNames: string[],
   ): Promise<void> {
-    checkLaunchTrust(this.state.repoRoot, this.state.config, agentNames, true);
+    const available: string[] = [];
+    const unavailable: Array<{ name: string; cli: string }> = [];
+    for (const name of agentNames) {
+      const cfg = this.state.config.agents[name];
+      if (!cfg) {
+        available.push(name);
+        continue;
+      }
+      try {
+        executablePath(cfg.cli, this.state.repoRoot, true);
+        available.push(name);
+      } catch {
+        unavailable.push({ name, cli: cfg.cli });
+      }
+    }
+    const effectiveAgentNames =
+      unavailable.length > 0 && available.length > 0 ? available : agentNames;
+    if (unavailable.length > 0 && available.length > 0) {
+      this.pushMessage(
+        'warn',
+        `Skipping unavailable agent(s): ${unavailable.map((u) => `${u.name} (${u.cli} not installed)`).join(', ')}. Running: ${effectiveAgentNames.join(', ')}.`,
+      );
+    }
+
+    checkLaunchTrust(this.state.repoRoot, this.state.config, effectiveAgentNames, true);
     // A configured --run id names the first team run only; later runs in the same
     // session get distinct ids so their blackboard state never merges.
     const runOrdinal = ++this.swarmRunCount;
@@ -1215,7 +1623,7 @@ export class TuiController {
     try {
       const result = await runner.run({
         prompt,
-        agentNames,
+        agentNames: effectiveAgentNames,
         driverOverride: this.driverOverride,
         keepWorktrees: this.keepWorktrees,
         signal: this.activeAbort.signal,

@@ -1,5 +1,11 @@
-import { Box, Text } from 'ink';
+import { Box, Text, useStdout } from 'ink';
 import type { AutocompleteSuggestion } from '../autocomplete.js';
+import {
+  PROMPT_CONTINUATION_PREFIX,
+  PROMPT_PREFIX,
+  computePromptLineWidth,
+  layoutPromptLines,
+} from '../prompt-layout.js';
 import type { TuiViewMode } from '../state.js';
 import { sanitizeTerminalText } from '../sanitize.js';
 
@@ -11,6 +17,7 @@ export interface PromptBarProps {
   selectedSuggestionIndex?: number;
   viewMode?: TuiViewMode;
   collapseTools?: boolean;
+  contentWidth?: number;
 }
 
 export function PromptBar({
@@ -21,11 +28,13 @@ export function PromptBar({
   selectedSuggestionIndex = 0,
   viewMode = 'dashboard',
   collapseTools = false,
+  contentWidth,
 }: PromptBarProps) {
-  const safeCursor = Math.max(0, Math.min(cursorPos ?? value.length, value.length));
-  const before = sanitizeTerminalText(value.slice(0, safeCursor));
-  const atCursor = value.slice(safeCursor, safeCursor + 1);
-  const after = sanitizeTerminalText(value.slice(safeCursor + (atCursor ? 1 : 0)));
+  const { stdout } = useStdout();
+  const effectiveWidth =
+    contentWidth ??
+    computePromptLineWidth((stdout as { columns?: number } | undefined)?.columns);
+  const layout = layoutPromptLines(value, cursorPos ?? value.length, effectiveWidth);
 
   return (
     <Box flexDirection="column">
@@ -59,18 +68,43 @@ export function PromptBar({
         paddingX={1}
         flexDirection="column"
       >
-        <Box>
-          <Text bold color={busy ? 'yellow' : 'green'}>
-            swarm&gt;{' '}
-          </Text>
-          <Text>{before}</Text>
-          <Text backgroundColor="cyan" color="black">
-            {atCursor ? sanitizeTerminalText(atCursor) : ' '}
-          </Text>
-          {after ? <Text>{after}</Text> : null}
+        <Box flexDirection="column">
+          {layout.lines.map((line, rowIdx) => {
+            const prefixNode =
+              rowIdx === 0 ? (
+                <Text bold color={busy ? 'yellow' : 'green'}>
+                  {PROMPT_PREFIX}
+                </Text>
+              ) : (
+                <Text>{PROMPT_CONTINUATION_PREFIX}</Text>
+              );
+            if (rowIdx !== layout.cursorRow) {
+              return (
+                <Text key={rowIdx}>
+                  {prefixNode}
+                  {sanitizeTerminalText(line.text)}
+                </Text>
+              );
+            }
+            const before = sanitizeTerminalText(line.text.slice(0, layout.cursorCol));
+            const atCursor = line.text.slice(layout.cursorCol, layout.cursorCol + 1);
+            const after = sanitizeTerminalText(
+              line.text.slice(layout.cursorCol + (atCursor ? 1 : 0)),
+            );
+            return (
+              <Text key={rowIdx}>
+                {prefixNode}
+                {before}
+                <Text backgroundColor="cyan" color="black">
+                  {atCursor ? sanitizeTerminalText(atCursor) : ' '}
+                </Text>
+                {after}
+              </Text>
+            );
+          })}
         </Box>
         <Text dimColor wrap="wrap">
-          Tab: complete/agent | Ctrl+G: diff | Ctrl+B: board | Ctrl+A: inbox | Ctrl+D: doctor | Ctrl+O: fold({collapseTools ? 'on' : 'off'}) | view:{viewMode} | Ctrl+C: cancel/exit
+          Tab: complete/agent | Ctrl+G: diff | Ctrl+B: board | Ctrl+A: inbox | Ctrl+P: models | Ctrl+D: doctor | Ctrl+O: fold({collapseTools ? 'on' : 'off'}) | view:{viewMode} | Ctrl+C: cancel/exit
         </Text>
       </Box>
     </Box>

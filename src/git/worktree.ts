@@ -142,10 +142,12 @@ function spawnGitWithStdin(
   args: string[],
   cwd: string,
   stdinData: Buffer,
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<{ stdout: Buffer; stderr: Buffer }> {
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn('git', args, {
       cwd,
+      env,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
@@ -202,7 +204,24 @@ async function workingTree(cwd: string): Promise<string> {
     const privateIndex = join(dir, 'index');
     const env = { ...process.env, GIT_INDEX_FILE: privateIndex };
     if (existsSync(index)) copyFileSync(index, privateIndex);
-    await execGit(['add', '-A', '--', '.', ':(exclude).swarm'], cwd, env);
+    // Stage modifications and deletions of tracked files (excluding .swarm).
+    await execGit(['add', '-u', '--', '.', ':(exclude).swarm'], cwd, env);
+    // Stage untracked non-ignored files outside .swarm/ without hitting gitignore pathspec errors.
+    const untracked = (
+      await execGit(
+        ['ls-files', '--others', '--exclude-standard', '--exclude=/.swarm', '--exclude=/.swarm/**', '-z'],
+        cwd,
+        env,
+      )
+    ).stdout;
+    if (untracked.length > 0) {
+      await spawnGitWithStdin(
+        ['add', '--pathspec-from-file=-', '--pathspec-file-nul'],
+        cwd,
+        untracked,
+        env,
+      );
+    }
     return (await execGit(['write-tree'], cwd, env)).stdout.toString().trim();
   } finally {
     rmSync(dir, {recursive: true, force: true});

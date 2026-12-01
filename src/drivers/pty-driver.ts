@@ -38,7 +38,7 @@ if pid == 0:
 def terminate(sig, frame=None):
     try:
         os.killpg(pid, signal.SIGKILL if sig == signal.SIGUSR1 else sig)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
         pass
 for sig in blocked:
     signal.signal(sig, terminate)
