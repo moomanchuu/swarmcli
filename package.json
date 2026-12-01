@@ -1,6 +1,7 @@
 {
   "name": "swarmcli",
   "version": "0.1.0",
+  "license": "MIT",
   "description": "Unified model-agnostic multi-agent coding CLI and local MCP Blackboard",
   "type": "module",
   "bin": {
