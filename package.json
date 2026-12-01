@@ -1,0 +1,38 @@
+{
+  "name": "swarmcli",
+  "version": "0.1.0",
+  "description": "Unified model-agnostic multi-agent coding CLI and local MCP Blackboard",
+  "type": "module",
+  "bin": {
+    "swarm": "./dist/cli.js",
+    "swarm-mcp": "./dist/mcp/bin.js",
+    "swarm-host-mcp": "./dist/mcp/host-bin.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "engines": {
+    "node": ">=24.1.0"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "pretest": "npm run build",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "mcp": "node dist/mcp/bin.js",
+    "mcp:host": "node dist/mcp/host-bin.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "ink": "^8.0.0",
+    "react": "^19.3.1",
+    "yaml": "^2.7.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.3.3",
+    "typescript": "^5.8.0",
+    "vitest": "^3.1.0"
+  }
+}
